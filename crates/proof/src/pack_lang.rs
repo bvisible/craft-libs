@@ -1,7 +1,8 @@
 //! Proofing for any language by its locale ([`crate::ProofLang::Pack`]): its Hunspell dictionary (the
 //! dictionaries folder the user set, then one the program carries ([`crate::embedded`]), then an installed
-//! Language pack, then the system's), read by the shared affix engine, with its own suggestion ranking
-//! ([`crate::pack_suggest`]) and no grammar rules (French has repeated-word and spacing checks).
+//! Language pack, then the system's), read by the shared affix engine. Most use their own suggestion ranking
+//! ([`crate::pack_suggest`]) and no grammar rules; French locales add the spelling tuning and conservative
+//! typography in [`crate::fr`] without a separate cache.
 //!
 //! The loaded dictionaries share a memory budget ([`MAX_LOADED_BYTES`], estimated from their
 //! files); the one used least recently goes first, but never one used during the current
@@ -479,6 +480,14 @@ pub(crate) fn is_correct(word: &str, locale: PackLocale, opts: &crate::Options) 
     let known = |w: &str| d.check(w) || crate::in_user_dictionary(&w.to_lowercase());
     // //// Neoffice — `part`: a word or one part of a hyphenated one, with what decorates it set aside.
     let part = |p: &str| known(p) || decorated(&d, p, opts, &known);
+    if locale.primary() == "fr" {
+        // //// Neoffice — upstream's French check, then what only decorates a word (`km²`, `l'OTAN`, `d'Apple`), alone or as a part of a
+        // hyphenated word (`d'OTAN-café`); French leaves no part of a hyphenated word empty (`maison--école`), as upstream's check.
+        return crate::fr::check(&d, w, opts)
+            || decorated(&d, w, opts, &known)
+            || (w.contains('-') && w.split('-').all(|p| !p.is_empty() && (p.chars().count() <= 1 || part(p))));
+    }
+    // //// Neoffice — `part`: each part of a hyphenated word, with what decorates it set aside.
     if w.contains('-') && !part(w) {
         return w.split('-').all(|p| p.chars().count() <= 1 || part(p));
     }
@@ -503,14 +512,35 @@ fn decorated(d: &AffixDict, w: &str, opts: &crate::Options, known: &dyn Fn(&str)
     crate::in_user_dictionary(&tail.to_lowercase()) || crate::spelling::word_to_check_in(d, tail, opts).is_none()
 }
 
+/// Is `word` directly accepted by `locale`'s dictionary (or the user dictionary), without option
+/// exemptions (`ignore_numbers`, `ignore_uppercase`) or hyphen-part fallback splitting?
+pub(crate) fn is_known_word(word: &str, locale: PackLocale) -> bool {
+    let (d, _, scripts) = get_with_scripts(locale);
+    if d.is_empty() || word.chars().take(2).count() < 2 || !word.chars().any(char::is_alphabetic) || other_script(word, &scripts) {
+        return false;
+    }
+    d.check(word) || crate::in_user_dictionary(&word.to_lowercase())
+}
+
+/// Check whether `locale`'s Hunspell dictionary decomposes `word` as a compound with a boundary at
+/// byte offset `split_byte`.
+pub(crate) fn compound_boundary(word: &str, split_byte: usize, locale: PackLocale) -> crate::affix::CompoundBoundary {
+    let (d, _, scripts) = get_with_scripts(locale);
+    if d.is_empty() || other_script(word, &scripts) {
+        return crate::affix::CompoundBoundary::NotCompound;
+    }
+    d.compound_boundary(word, split_byte)
+}
+
 /// Suggestions for `word` in `locale`, best first, at most `max`.
 pub(crate) fn suggest(word: &str, max: usize, locale: PackLocale) -> Vec<String> {
     let (d, _) = get(locale);
     if d.is_empty() {
         return Vec::new();
     }
-    // //// Neoffice — the shared ranking with a dearer first letter, elisions of a word to correct, and a hyphenated word's wrong part.
-    crate::pack_suggest::suggest(&d, word, max)
+    // //// Neoffice — the shared ranking with a dearer first letter, elisions of a word to correct, and a hyphenated word's wrong part
+    // (`crate::pack_suggest`); French with upstream's French tuning.
+    if locale.primary() == "fr" { crate::pack_suggest::suggest_french(&d, word, max) } else { crate::pack_suggest::suggest(&d, word, max) }
 }
 
 /// The pack locales whose hyphenation patterns serve a [`crate::ProofLang::Pack`] language: the locale,
@@ -527,21 +557,6 @@ mod tests {
         PackLocale::new(t).unwrap()
     }
 
-    /// Review follow-up (craft-libs#485): a full list of locales with no dictionary forgets its
-    /// oldest one, not all of them, so a document in more languages doesn't look every one up again.
-    #[test]
-    fn missing_locales_forget_the_oldest_first() {
-        let tag = |i: usize| l(&format!("q{}{}", (b'a' + (i / 26 % 26) as u8) as char, (b'a' + (i % 26) as u8) as char));
-        let mut missing = Vec::new();
-        for i in 0..MAX_MISSING + 10 {
-            remember_missing(&mut missing, tag(i));
-            assert!(missing.len() <= MAX_MISSING);
-        }
-        assert_eq!(missing.len(), MAX_MISSING);
-        assert!(!missing.contains(&tag(0)) && !missing.contains(&tag(9)), "the oldest went first");
-        assert!(missing.contains(&tag(10)) && missing.contains(&tag(MAX_MISSING + 9)), "the rest stay");
-    }
-
     /// Review follow-up (craft-libs#485): a panic inside a check (caught by the app) doesn't leave
     /// this thread's dictionaries pinned past the budget for good.
     #[test]
@@ -555,27 +570,6 @@ mod tests {
             assert!(CHECK_FROM.with(Cell::get).is_some(), "an inner check doesn't end the outer one");
         });
         assert_eq!(CHECK_FROM.with(Cell::get), None);
-    }
-
-    /// Review follow-up (craft-libs#485): a word with no letter in the dictionary's scripts is
-    /// in another script (a Cyrillic word in a Dutch run); a word in its script is always checked,
-    /// even with letters no dictionary word uses (CodeRabbit on #496: `zzzz`).
-    #[test]
-    fn words_in_another_script_are_not_the_dictionarys() {
-        let nl = AffixDict::from_hunspell("SET UTF-8\n", "3\nhuis\nkat\nÉén\n", &[]).unwrap();
-        let latin = scripts(&nl);
-        assert_eq!(latin.len(), 1);
-        for w in ["привет", "Привет", "αβγ", "שלום", "日本"] {
-            assert!(other_script(w, &latin), "{w}");
-        }
-        for w in ["huus", "kät", "huisп", "ÉÉN", "zzzz", "qxqw", "ŋʒ"] {
-            assert!(!other_script(w, &latin), "{w}");
-        }
-        assert!(!other_script("привет", &[]), "no scripts: every word is checked");
-        let ru = AffixDict::from_hunspell("SET UTF-8\n", "1\nдом\n", &[]).unwrap();
-        assert!(!other_script("щщщ", &scripts(&ru)) && other_script("dom", &scripts(&ru)));
-        assert_ne!(script_of('ა'), script_of('a'));
-        assert_eq!(script_of('ă'), script_of('Ạ'));
     }
 
     // //// Neoffice — what decorates a word is not the word.

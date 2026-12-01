@@ -405,7 +405,8 @@ fn corrupted_files_never_panic() {
         let bytes = img.write();
         assert!(read_all(&bytes).is_ok());
         let mut state = 0x9e37_79b9_u32;
-        for _ in 0..2000 {
+        // The gate runs a divisor's fraction of the rounds; nightly runs all.
+        for _ in 0..2000 / craft_testkit::hostile::divisor() {
             let mut b = bytes.clone();
             for _ in 0..3 {
                 state ^= state << 13;
@@ -1001,6 +1002,21 @@ fn the_pixel_budget_is_charged_before_decoding_and_decoding_can_be_cancelled() {
     assert!(xcf.layer_pixels(0, &mut budget, GO).is_ok());
     assert_eq!(budget, 5);
     assert_eq!(xcf.layer_pixels(0, &mut MAX_PIXEL_BYTES.clone(), &|| false), Err(Error::Cancelled));
+}
+
+#[test]
+fn parsing_layer_metadata_can_be_cancelled_between_records() {
+    let mut img = TestImage::rgb8(3, 3);
+    img.layers.push(TestLayer::rgba("first", 3, 3, rgba(3, 3, |_, _| [1, 2, 3, 255])));
+    img.layers.push(TestLayer::rgba("second", 3, 3, rgba(3, 3, |_, _| [4, 5, 6, 255])));
+    let bytes = img.write();
+    let checks = Cell::new(0);
+    let keep_going = || {
+        checks.set(checks.get() + 1);
+        checks.get() <= 1
+    };
+    assert_eq!(Xcf::parse_with(&bytes, &keep_going).err(), Some(Error::Cancelled));
+    assert_eq!(checks.get(), 2, "the second layer is not parsed after cancellation");
 }
 
 #[test]

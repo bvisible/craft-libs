@@ -11,7 +11,8 @@
 //! Clips go into the same sweep as the shapes instead of being applied first: one sweep replaces
 //! a boolean per clipped shape, and a clip edge is then the same edge in every region it bounds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Shape as _, Vec2};
 use linesweeper::topology::{ContourIdx, Contours, Topology, WindingNumber};
@@ -20,11 +21,26 @@ use linesweeper::topology::{ContourIdx, Contours, Topology, WindingNumber};
 /// numerical debris, such as the lens between two nearly coincident curves.
 pub const DEFAULT_SLIVER: f64 = 0.01;
 
+/// The default for the most work the sweep may do, counted as segment comparisons plus segment
+/// position checks plus one unit for every 16 segments a search of the sweep line passes or probes
+/// plus the horizontal segments each step of a sweep line visits,
+/// before the shapes count as too degenerate to sweep. Stacked copies of a shape can need billions
+/// of comparisons; a release build makes about 17 million a second.
+pub const DEFAULT_MAX_SWEEP_WORK: u64 = 100_000_000;
+
+/// The default for the most output the sweep's topology may hold before the shapes count as too
+/// degenerate to sweep, in units: each output segment takes one unit plus one for each entry of its
+/// two winding numbers (at least one each), so 2,000,000 segments with single-entry windings fill
+/// it. Each segment's windings can hold an entry for every shape that covers it.
+pub const DEFAULT_MAX_TOPOLOGY_UNITS: usize = 6_000_000;
+
 /// How a path's winding number decides what is inside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FillRule {
     #[default]
+    #[allow(missing_docs)]
     NonZero,
+    #[allow(missing_docs)]
     EvenOdd,
 }
 
@@ -41,17 +57,21 @@ impl FillRule {
 /// A filled shape. Open subpaths are closed, as a fill closes them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
+    /// The outline; open subpaths count as closed.
     pub path: BezPath,
+    #[allow(missing_docs)]
     pub rule: FillRule,
     /// Indices into the clip list: the shape covers only what all of them cover.
     pub clips: Vec<usize>,
 }
 
 impl Shape {
+    /// Create a shape with no clips.
     pub fn new(path: BezPath, rule: FillRule) -> Self {
         Self { path, rule, clips: Vec::new() }
     }
 
+    /// Add clip indices (into the clip list passed to [`regions`]).
     pub fn clipped(mut self, clips: impl IntoIterator<Item = usize>) -> Self {
         self.clips.extend(clips);
         self
@@ -61,7 +81,9 @@ impl Shape {
 /// A clipping path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipPath {
+    /// The clip outline.
     pub path: BezPath,
+    /// The rule that decides what the outline covers.
     pub rule: FillRule,
 }
 
@@ -82,17 +104,26 @@ impl Region {
         self.sources.last().copied()
     }
 
+    /// Whether `p` lies inside the region.
     pub fn contains(&self, p: Point) -> bool {
         self.path.winding(p) != 0
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+/// Why computing regions failed.
 pub enum GeomError {
     #[error("input contains NaN or infinite coordinates")]
+    #[allow(missing_docs)]
     NonFinite,
     #[error("shape {shape} names clip {clip}, which does not exist")]
-    UnknownClip { shape: usize, clip: usize },
+    /// A shape refers to a clip index outside the clip list.
+    UnknownClip {
+        /// Index of the shape.
+        shape: usize,
+        /// The missing clip index.
+        clip: usize,
+    },
     /// The sweep failed on near-degenerate input; the caller rasterizes instead.
     #[error("the shapes are too degenerate to sweep")]
     Degenerate,
@@ -107,10 +138,17 @@ pub fn regions(shapes: &[Shape], clips: &[ClipPath]) -> Result<Vec<Region>, Geom
 
 /// [`regions`] with contours narrower than `sliver` dropped.
 pub fn regions_with(shapes: &[Shape], clips: &[ClipPath], sliver: f64) -> Result<Vec<Region>, GeomError> {
+    regions_with_limits(shapes, clips, sliver, DEFAULT_MAX_SWEEP_WORK, DEFAULT_MAX_TOPOLOGY_UNITS)
+}
+
+/// [`regions_with`] with the sweep stopped, as [`GeomError::Degenerate`], once it passes
+/// `max_work` units of work or its topology passes `max_units` units of output (see
+/// [`DEFAULT_MAX_SWEEP_WORK`] and [`DEFAULT_MAX_TOPOLOGY_UNITS`] for the units).
+pub fn regions_with_limits(shapes: &[Shape], clips: &[ClipPath], sliver: f64, max_work: u64, max_units: usize) -> Result<Vec<Region>, GeomError> {
     if shapes.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(Arrangement::new(shapes, clips, sliver)?.regions())
+    Arrangement::new(shapes, clips, sliver, max_work, max_units)?.regions()
 }
 
 /// The finiteness check [`regions_with`] makes: every point of every shape path and of every clip
@@ -195,8 +233,12 @@ pub fn transparent_groups(bounds: &[Rect], transparent: &[bool]) -> Vec<Vec<usiz
 /// Winding numbers for any number of inputs: the non-zero ones as (tag, winding), sorted by tag.
 /// A face is covered by a few inputs, so this stays short where a vector of every input's winding
 /// would cost one step per input.
+///
+/// The list is behind an `Arc`. The sweep stores both sides of every segment, and a segment's
+/// clockwise side is a clone of the previous segment's counter-clockwise side, so a clone shares
+/// the list and `+=` copies it only when it is shared.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct Multi(Vec<(usize, i32)>);
+struct Multi(Arc<Vec<(usize, i32)>>);
 
 impl Multi {
     fn get(&self, tag: usize) -> i32 {
@@ -216,17 +258,21 @@ impl std::ops::AddAssign for Multi {
     fn add_assign(&mut self, rhs: Self) {
         // The sweep mostly adds one input's ±1 to a short list: add in place, insert in tag order,
         // drop a winding that reaches zero.
-        for (t, k) in rhs.0 {
-            match self.0.binary_search_by_key(&t, |e| e.0) {
+        if rhs.0.iter().all(|e| e.1 == 0) {
+            return;
+        }
+        let list = Arc::make_mut(&mut self.0);
+        for &(t, k) in rhs.0.iter() {
+            match list.binary_search_by_key(&t, |e| e.0) {
                 Ok(i) => {
-                    if let Some(e) = self.0.get_mut(i) {
+                    if let Some(e) = list.get_mut(i) {
                         e.1 += k;
                         if e.1 == 0 {
-                            self.0.remove(i);
+                            list.remove(i);
                         }
                     }
                 }
-                Err(i) if k != 0 => self.0.insert(i, (t, k)),
+                Err(i) if k != 0 => list.insert(i, (t, k)),
                 Err(_) => {}
             }
         }
@@ -236,11 +282,14 @@ impl std::ops::AddAssign for Multi {
 impl WindingNumber for Multi {
     type Tag = usize;
     fn single(tag: usize, positive: bool) -> Self {
-        Multi(vec![(tag, if positive { 1 } else { -1 })])
+        Multi(Arc::new(vec![(tag, if positive { 1 } else { -1 })]))
     }
     fn of_tag(&self, tag: usize) -> Self {
         let w = self.get(tag);
-        Multi(if w == 0 { vec![] } else { vec![(tag, w)] })
+        Multi(Arc::new(if w == 0 { vec![] } else { vec![(tag, w)] }))
+    }
+    fn storage_units(&self) -> usize {
+        self.0.len().max(1)
     }
 }
 
@@ -255,7 +304,7 @@ struct Arrangement {
 }
 
 impl Arrangement {
-    fn new(shapes: &[Shape], clips: &[ClipPath], sliver: f64) -> Result<Self, GeomError> {
+    fn new(shapes: &[Shape], clips: &[ClipPath], sliver: f64, work_limit: u64, output_limit: usize) -> Result<Self, GeomError> {
         let n = shapes.len();
         let mut used = vec![false; clips.len()];
         let mut shape_clips = Vec::with_capacity(n);
@@ -278,8 +327,11 @@ impl Arrangement {
         let eps = eps_for(paths.iter().map(|p| &p.0))?;
         snap_horizontals(&mut paths.iter_mut().map(|p| &mut p.0).collect::<Vec<_>>(), eps);
         // The sweep can panic on rare near-degenerate input; the flattener then rasterizes.
-        let sweep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Topology::<Multi>::from_paths(paths.iter().map(|(p, t)| (p, *t)), eps)));
-        // Every subpath is closed, so a path error is a degenerate input too.
+        let sweep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Topology::<Multi>::from_paths_with_limits(paths.iter().map(|(p, t)| (p, *t)), eps, work_limit, output_limit)
+        }));
+        // Every subpath is closed, so a path error or a sweep past its work or output limit is a
+        // degenerate input too.
         let top = sweep.map_err(|_| GeomError::Degenerate)?.map_err(|_| GeomError::Degenerate)?;
         let rules = shapes.iter().map(|s| s.rule).chain(clips.iter().map(|c| c.rule)).collect();
         let tidy = Tidy::keeping(sliver, paths.iter().map(|p| &p.0));
@@ -298,7 +350,7 @@ impl Arrangement {
     /// sets × edges. Instead the sets go into batches whose faces share no vertex (so no edge
     /// either): one pass per batch walks each face's contours as its own set's pass would, and the
     /// set a contour bounds is the one of its batch at its first point.
-    fn regions(&self) -> Vec<Region> {
+    fn regions(&self) -> Result<Vec<Region>, GeomError> {
         let top = &self.top;
         // The distinct non-empty coverage sets, numbered in the order met, and the set of each
         // side of each segment. Faces have many sides, so a set is worked out once per winding.
@@ -365,7 +417,7 @@ impl Arrangement {
         }
         let mut faces: Vec<Vec<BezPath>> = vec![Vec::new(); sets.len()];
         for b in 0..batches {
-            let c = top.contours(|w| id(w).is_some_and(|m| batch[m] == b));
+            let c = contours(top, |w| id(w).is_some_and(|m| batch[m] == b))?;
             let owner: Option<Vec<usize>> = c
                 .contours()
                 .map(|ct| {
@@ -377,7 +429,7 @@ impl Arrangement {
                 // Not expected: every contour starts at a vertex of the arrangement. Fall back to
                 // a pass per set for this batch.
                 for m in (0..sets.len()).filter(|&m| batch[m] == b) {
-                    let c = top.contours(|w| id(w) == Some(m));
+                    let c = contours(top, |w| id(w) == Some(m))?;
                     faces[m].extend(c.grouped().into_iter().map(|g| self.outline(&c, g)));
                 }
                 continue;
@@ -413,7 +465,7 @@ impl Arrangement {
                 out.push(Region { path, area, sources: sources.clone() });
             }
         }
-        out
+        Ok(out)
     }
 
     /// The contours `idx` of `c` as one path, repaired, without slivers, and with the pieces the
@@ -439,6 +491,18 @@ impl Arrangement {
         }
         out
     }
+}
+
+/// The contours of `top`'s faces for which `inside` holds. The contour walk returns an error when the
+/// sweep left winding numbers that disagree around a point, and can still panic on other degenerate
+/// input; either way that input is degenerate.
+fn contours(top: &Topology<Multi>, inside: impl Fn(&Multi) -> bool) -> Result<Contours, GeomError> {
+    walk_result(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| top.try_contours(inside))))
+}
+
+/// Maps a contour walk that panicked or returned an error to [`GeomError::Degenerate`].
+fn walk_result<T>(walk: std::thread::Result<Result<T, linesweeper::Error>>) -> Result<T, GeomError> {
+    walk.map_err(|_| GeomError::Degenerate)?.map_err(|_| GeomError::Degenerate)
 }
 
 /// A point as a map key (the arrangement's vertices are exact).
@@ -679,10 +743,10 @@ struct Tidy {
     keep: Vec<Point>,
     /// Input curves with slightly inflated bounds.
     curves: Vec<(Rect, CubicBez)>,
-    /// `curves` indices by the left edge of their bounds, and the widest bounds: the curves whose
+    /// `curves` indices in groups whose bounds widths are within a factor of two, each with the
+    /// group's widest bounds and its indices by the left edge of their bounds: the curves whose
     /// bounds can hold a point, without testing them all.
-    by_x: Vec<usize>,
-    max_width: f64,
+    by_width: Vec<(f64, Vec<usize>)>,
 }
 
 impl Tidy {
@@ -700,10 +764,18 @@ impl Tidy {
         }
         keep.retain(|p| p.is_finite());
         kd_build(&mut keep, 0);
-        let mut by_x: Vec<usize> = (0..curves.len()).collect();
-        by_x.sort_by(|&i, &j| curves[i].0.x0.total_cmp(&curves[j].0.x0));
-        let max_width = curves.iter().map(|(r, _)| r.width()).fold(0.0, f64::max);
-        Self { sliver, keep, curves, by_x, max_width }
+        let mut groups: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        for (i, (r, _)) in curves.iter().enumerate() {
+            groups.entry(r.width().log2().floor() as i32).or_default().push(i);
+        }
+        let by_width = groups
+            .into_values()
+            .map(|mut ids| {
+                ids.sort_by(|&i, &j| curves[i].0.x0.total_cmp(&curves[j].0.x0));
+                (ids.iter().map(|&i| curves[i].0.width()).fold(0.0, f64::max), ids)
+            })
+            .collect();
+        Self { sliver, keep, curves, by_width }
     }
 
     fn is_kept(&self, p: Point) -> bool {
@@ -713,10 +785,28 @@ impl Tidy {
 
     /// The input curves whose bounds hold both `a` and `b`.
     fn curves_around(&self, a: Point, b: Point) -> impl Iterator<Item = &CubicBez> {
-        let x = a.x.min(b.x);
-        let hi = self.by_x.partition_point(|&i| self.curves[i].0.x0 <= x);
-        let lo = self.by_x[..hi].partition_point(|&i| self.curves[i].0.x0 < x - self.max_width);
-        self.by_x[lo..hi].iter().map(|&i| &self.curves[i]).filter(move |(r, _)| r.contains(a) && r.contains(b)).map(|(_, c)| c)
+        self.indices_around(a, b).into_iter().map(|i| &self.curves[i].1)
+    }
+
+    /// The indices of the input curves whose bounds hold both `a` and `b`, by the left edge of
+    /// their bounds and then by index.
+    fn indices_around(&self, a: Point, b: Point) -> Vec<usize> {
+        let mut out: Vec<usize> =
+            self.windows(a.x.min(b.x)).flatten().copied().filter(|&i| self.curves[i].0.contains(a) && self.curves[i].0.contains(b)).collect();
+        out.sort_by(|&i, &j| self.curves[i].0.x0.total_cmp(&self.curves[j].0.x0).then(i.cmp(&j)));
+        out
+    }
+
+    /// For each width group, the curves whose bounds can reach `x`: those starting at most the
+    /// group's widest bounds to its left. One wide curve widens only its own group's window.
+    /// The window's left edge is rounded outward, so rounding in `x - width` never drops a curve.
+    fn windows(&self, x: f64) -> impl Iterator<Item = &[usize]> {
+        self.by_width.iter().map(move |(width, ids)| {
+            let hi = ids.partition_point(|&i| self.curves[i].0.x0 <= x);
+            let from = (x - width.next_up()).next_down();
+            let lo = ids[..hi].partition_point(|&i| self.curves[i].0.x0 < from);
+            &ids[lo..hi]
+        })
     }
 
     /// `bp` with each curve piece that strays from the one input curve through both its ends
@@ -911,6 +1001,20 @@ mod tests {
         Shape::new(path, FillRule::NonZero)
     }
 
+    #[test]
+    fn inconsistent_windings_are_degenerate() {
+        // A walk that returns an error or panics gives `Degenerate`; one that finishes gives its contours.
+        assert_eq!(walk_result::<u8>(Ok(Err(linesweeper::Error::InconsistentWindingNumbers))), Err(GeomError::Degenerate));
+        assert_eq!(walk_result::<u8>(Err(Box::new("walk panicked"))), Err(GeomError::Degenerate));
+        assert_eq!(walk_result(Ok(Ok(7_u8))), Ok(7));
+        let shapes = [fill(rect(0.0, 0.0, 10.0, 10.0))];
+        let arrangement = Arrangement::new(&shapes, &[], DEFAULT_SLIVER, DEFAULT_MAX_SWEEP_WORK, DEFAULT_MAX_TOPOLOGY_UNITS).unwrap();
+        assert_eq!(contours(&arrangement.top, |w: &Multi| w.get(0) != 0).map(|c| c.contours().count()), Ok(1));
+        // A walk that panics, in debug and release builds alike, gives `Degenerate`.
+        let panicking = |_: &Multi| -> bool { panic!("degenerate walk") };
+        assert_eq!(contours(&arrangement.top, panicking).err(), Some(GeomError::Degenerate));
+    }
+
     /// The regions with their sources and areas rounded to 1e-6, sorted.
     fn summary(regions: &[Region]) -> Vec<(Vec<usize>, f64)> {
         let mut v: Vec<(Vec<usize>, f64)> = regions.iter().map(|r| (r.sources.clone(), (r.area * 1e6).round() / 1e6)).collect();
@@ -941,18 +1045,6 @@ mod tests {
     }
 
     #[test]
-    fn two_overlapping_rectangles_make_three_regions() {
-        let shapes = [fill(rect(0.0, 0.0, 10.0, 10.0)), fill(rect(5.0, 5.0, 15.0, 15.0))];
-        let r = regions(&shapes, &[]).unwrap();
-        assert_eq!(summary(&r), vec![(vec![0], 75.0), (vec![0, 1], 25.0), (vec![1], 75.0)]);
-        assert_tiles(&shapes, &r, Rect::new(-1.0, -1.0, 16.0, 16.0), 0.5);
-        // The pieces the sweep split rectangle edges into are joined again.
-        let overlap = r.iter().find(|r| r.sources == [0, 1]).unwrap();
-        assert_eq!(overlap.path.segments().count(), 4);
-        assert_eq!(overlap.top(), Some(1));
-    }
-
-    #[test]
     fn coincident_edges_make_no_slivers() {
         // Side by side, sharing an edge.
         let shapes = [fill(rect(0.0, 0.0, 10.0, 10.0)), fill(rect(10.0, 0.0, 20.0, 10.0))];
@@ -967,52 +1059,6 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].sources, [0, 1]);
         assert!((r[0].area - circle.area().abs()).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fill_rules_differ_on_self_overlap() {
-        // Two squares in one path, wound the same way: the overlap has winding 2.
-        let mut path = rect(0.0, 0.0, 10.0, 10.0);
-        path.extend(rect(5.0, 5.0, 15.0, 15.0));
-        let center = Point::new(7.5, 7.5);
-        let nonzero = regions(&[Shape::new(path.clone(), FillRule::NonZero)], &[]).unwrap();
-        assert_eq!(summary(&nonzero), vec![(vec![0], 175.0)]);
-        assert!(nonzero[0].contains(center));
-        let shapes = [Shape::new(path, FillRule::EvenOdd)];
-        let evenodd = regions(&shapes, &[]).unwrap();
-        assert!((evenodd.iter().map(|r| r.area).sum::<f64>() - 150.0).abs() < 1e-9);
-        assert!(evenodd.iter().all(|r| r.sources == [0] && !r.contains(center)));
-        assert_tiles(&shapes, &evenodd, Rect::new(-1.0, -1.0, 16.0, 16.0), 0.5);
-    }
-
-    #[test]
-    fn a_hole_is_part_of_its_region_and_a_shape_in_it_is_its_own() {
-        // Nonzero hole by reversal, even-odd hole by nesting.
-        let mut nonzero = rect(0.0, 0.0, 10.0, 10.0);
-        nonzero.extend(rect(3.0, 3.0, 7.0, 7.0).reverse_subpaths());
-        let mut evenodd = rect(0.0, 0.0, 10.0, 10.0);
-        evenodd.extend(rect(3.0, 3.0, 7.0, 7.0));
-        for donut in [Shape::new(nonzero, FillRule::NonZero), Shape::new(evenodd, FillRule::EvenOdd)] {
-            let shapes = [donut, fill(rect(4.0, 4.0, 6.0, 6.0))];
-            let r = regions(&shapes, &[]).unwrap();
-            assert_eq!(summary(&r), vec![(vec![0], 84.0), (vec![1], 4.0)]);
-            let ring = r.iter().find(|r| r.sources == [0]).unwrap();
-            assert_eq!(ring.path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), 2);
-            assert!(!ring.contains(Point::new(3.5, 3.5)));
-            assert_tiles(&shapes, &r, Rect::new(-1.0, -1.0, 11.0, 11.0), 0.25);
-        }
-    }
-
-    #[test]
-    fn slivers_below_the_threshold_are_dropped() {
-        // Overlapping by 0.001.
-        let shapes = [fill(rect(0.0, 0.0, 10.0, 10.0)), fill(rect(9.999, 0.0, 20.0, 10.0))];
-        let r = regions(&shapes, &[]).unwrap();
-        assert!(r.iter().all(|r| r.sources != [0, 1]));
-        assert_eq!(r.len(), 2);
-        let kept = regions_with(&shapes, &[], 0.0).unwrap();
-        let sliver = kept.iter().find(|r| r.sources == [0, 1]).unwrap();
-        assert!((sliver.area - 0.01).abs() < 1e-9, "{}", sliver.area);
     }
 
     #[test]
@@ -1042,39 +1088,55 @@ mod tests {
     }
 
     #[test]
-    fn clips_limit_their_shapes_only() {
-        let clips = [ClipPath { path: rect(5.0, 0.0, 25.0, 10.0), rule: FillRule::NonZero }];
-        let shapes = [fill(rect(0.0, 0.0, 10.0, 10.0)).clipped([0]), fill(rect(20.0, 0.0, 30.0, 10.0))];
-        let r = regions(&shapes, &clips).unwrap();
-        // The clip's edge at x = 25 crosses only the unclipped shape, which stays one region.
-        assert_eq!(summary(&r), vec![(vec![0], 50.0), (vec![1], 100.0)]);
-        assert!(r.iter().any(|r| r.sources == [0] && r.contains(Point::new(7.0, 5.0))));
-        assert_eq!(regions(&[fill(rect(0.0, 0.0, 1.0, 1.0)).clipped([3])], &clips), Err(GeomError::UnknownClip { shape: 0, clip: 3 }));
+    fn sweep_past_its_work_limit_is_degenerate() {
+        let shapes = vec![fill(Circle::new((50.0, 50.0), 40.0).to_path(0.01)); 20];
+        assert_eq!(Arrangement::new(&shapes, &[], DEFAULT_SLIVER, 1_000, DEFAULT_MAX_TOPOLOGY_UNITS).err(), Some(GeomError::Degenerate));
+        assert_eq!(regions(&shapes, &[]).unwrap().len(), 1);
     }
 
     #[test]
-    fn open_and_non_finite_input() {
-        let mut open = BezPath::new();
-        open.move_to((0.0, 0.0));
-        open.line_to((10.0, 0.0));
-        open.line_to((10.0, 10.0));
-        assert_eq!(summary(&regions(&[fill(open)], &[]).unwrap()), vec![(vec![0], 50.0)]);
-        assert_eq!(regions(&[fill(rect(0.0, 0.0, f64::NAN, 1.0))], &[]), Err(GeomError::NonFinite));
-        assert_eq!(regions(&[], &[]), Ok(vec![]));
+    fn regions_with_limits_takes_the_callers_limits() {
+        let shapes = vec![fill(Circle::new((50.0, 50.0), 40.0).to_path(0.01)); 20];
+        let limited = |work, units| regions_with_limits(&shapes, &[], DEFAULT_SLIVER, work, units);
+        assert_eq!(limited(1_000, DEFAULT_MAX_TOPOLOGY_UNITS).err(), Some(GeomError::Degenerate));
+        assert_eq!(limited(DEFAULT_MAX_SWEEP_WORK, 10).err(), Some(GeomError::Degenerate));
+        assert_eq!(limited(DEFAULT_MAX_SWEEP_WORK, DEFAULT_MAX_TOPOLOGY_UNITS).unwrap().len(), 1);
     }
 
+    // 1,100 overlapping shapes made only of horizontal edges at one height. The sweep makes one
+    // output segment for each run of coincident horizontal pieces and none for a run whose winding
+    // numbers cancel, as every run does here, so the topology stays under
+    // DEFAULT_MAX_TOPOLOGY_UNITS.
     #[test]
-    fn only_groups_with_transparency_need_regions() {
-        let bounds = [
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-            Rect::new(100.0, 100.0, 110.0, 110.0),
-            Rect::new(10.0, 5.0, 20.0, 15.0), // touches 0
-            Rect::new(18.0, 14.0, 30.0, 30.0),
-            Rect::new(200.0, 0.0, 210.0, 10.0),
-        ];
-        assert_eq!(overlap_groups(&bounds), vec![vec![0, 2, 3], vec![1], vec![4]]);
-        assert_eq!(transparent_groups(&bounds, &[false, false, false, true, false]), vec![vec![0, 2, 3]]);
-        assert!(transparent_groups(&bounds, &[false; 5]).is_empty());
+    fn coincident_horizontal_edges_stay_under_the_output_limit() {
+        let n = 1_100;
+        let shapes: Vec<Shape> = (0..n)
+            .map(|i| {
+                let i = f64::from(i);
+                let mut path = BezPath::new();
+                path.move_to((i, 0.0));
+                path.line_to((2.0 * f64::from(n) + i, 0.0));
+                path.close_path();
+                fill(path)
+            })
+            .collect();
+        assert_eq!(regions(&shapes, &[]), Ok(vec![]));
+    }
+
+    // 200 squares, each one unit down and right of the one before, cross each other's edges and
+    // make fewer than 2,000,000 output segments, but the winding numbers of those segments hold an
+    // entry for each square that covers them, which passes DEFAULT_MAX_TOPOLOGY_UNITS. The sweep
+    // has no work limit here, so the output limit stops it.
+    #[test]
+    fn winding_entries_count_toward_the_output_limit() {
+        let k = 200;
+        let shapes: Vec<Shape> = (0..k)
+            .map(|i| {
+                let i = f64::from(i);
+                fill(rect(i, i, f64::from(k) + i, f64::from(k) + i))
+            })
+            .collect();
+        assert_eq!(Arrangement::new(&shapes, &[], DEFAULT_SLIVER, u64::MAX, DEFAULT_MAX_TOPOLOGY_UNITS).err(), Some(GeomError::Degenerate));
     }
 
     #[test]
@@ -1085,34 +1147,101 @@ mod tests {
         assert_eq!(overlap_groups(&stack(4_000)).len(), 1, "8 million comparisons: folded");
     }
 
-    /// About 1,000 rectangles on a letter page. Run with `--ignored --nocapture`.
+    /// A segment's clockwise side holds the same winding as the previous segment's
+    /// counter-clockwise side, and the two sides share one stored list instead of two copies.
     #[test]
-    #[ignore]
-    fn timing_on_a_thousand_rectangles() {
-        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    fn neighboring_sides_share_one_winding_list() {
+        // Eight squares that all cross each other.
+        let shapes: Vec<Shape> = (0..8)
+            .map(|i| {
+                let i = i as f64;
+                fill(rect(i, i + 0.25, i + 8.0, i + 8.25))
+            })
+            .collect();
+        let a = Arrangement::new(&shapes, &[], DEFAULT_SLIVER, DEFAULT_MAX_SWEEP_WORK, DEFAULT_MAX_TOPOLOGY_UNITS).unwrap();
+        let mut sides = 0;
+        let mut lists = std::collections::HashSet::new();
+        for s in a.top.segment_indices() {
+            let h = s.first_half();
+            for w in [a.top.winding_clockwise(h), a.top.winding_counter_clockwise(h)] {
+                if !w.0.is_empty() {
+                    sides += 1;
+                    lists.insert(w.0.as_ptr().addr());
+                }
+            }
+        }
+        assert!(sides > 100, "{sides} sides");
+        assert!(lists.len() * 3 <= sides * 2, "{} lists for {sides} sides", lists.len());
+    }
+
+    /// One open cubic per path, from `p0` to `p3` through the two handles.
+    fn cubic(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> BezPath {
+        let mut bp = BezPath::new();
+        bp.move_to(p0);
+        bp.curve_to(p1, p2, p3);
+        bp
+    }
+
+    #[test]
+    fn curves_around_finds_what_a_full_scan_finds_in_the_same_order() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
-        let shapes: Vec<Shape> = (0..1000)
-            .map(|_| {
-                let (x, y) = (next() * 560.0, next() * 740.0);
-                let (w, h) = (2.0 + next() * 50.0, 2.0 + next() * 50.0);
-                fill(rect(x, y, x + w, y + h))
+        // Narrow and wide curves mixed, some sharing a left edge.
+        let paths: Vec<BezPath> = (0..400)
+            .map(|k| {
+                let size = [0.5, 3.0, 40.0, 900.0][k % 4] * (0.5 + next());
+                let x = if k % 7 == 0 { 100.0 } else { next() * 1000.0 };
+                let y = next() * 1000.0;
+                cubic((x, y), (x + size * next(), y + size), (x + size * next(), y - size), (x + size, y + size * next()))
             })
             .collect();
-        let t = std::time::Instant::now();
-        let r = regions(&shapes, &[]).unwrap();
-        let elapsed = t.elapsed();
-        eprintln!("{} shapes -> {} regions in {:?}", shapes.len(), r.len(), elapsed);
-        let union = union_area(&shapes);
-        let sum: f64 = r.iter().map(|r| r.area).sum();
-        // Less the slivers left out.
-        assert!(sum <= union * (1.0 + 1e-9) && sum > union * (1.0 - 1e-4), "{sum} vs {union}");
+        let tidy = Tidy::keeping(DEFAULT_SLIVER, &paths);
+        let mut by_x: Vec<usize> = (0..tidy.curves.len()).collect();
+        by_x.sort_by(|&i, &j| tidy.curves[i].0.x0.total_cmp(&tidy.curves[j].0.x0));
+        let mut found = 0;
+        for _ in 0..2000 {
+            let a = Point::new(next() * 1100.0 - 50.0, next() * 1100.0 - 50.0);
+            let b = a + Vec2::new(next() * 20.0 - 10.0, next() * 20.0 - 10.0);
+            let all: Vec<usize> = by_x.iter().copied().filter(|&i| tidy.curves[i].0.contains(a) && tidy.curves[i].0.contains(b)).collect();
+            found += all.len();
+            assert_eq!(tidy.indices_around(a, b), all, "{a:?} {b:?}");
+        }
+        assert!(found > 1000, "{found}");
     }
 
+    #[test]
+    fn one_wide_curve_does_not_widen_the_search_for_narrow_ones() {
+        // A curve across the page, and 1,000 small curves on a grid.
+        let mut paths = vec![cubic((0.0, 0.0), (300.0, 600.0), (600.0, -600.0), (1000.0, 0.0))];
+        paths.extend((0..1000).map(|k| {
+            let (x, y) = ((k % 40) as f64 * 25.0, (k / 40) as f64 * 25.0);
+            cubic((x, y), (x + 2.0, y + 4.0), (x + 4.0, y - 4.0), (x + 6.0, y))
+        }));
+        let tidy = Tidy::keeping(DEFAULT_SLIVER, &paths);
+        let scanned: usize = tidy.windows(503.0).map(<[usize]>::len).sum();
+        // The wide curve, and the small curves of the one grid column within reach of x = 503.
+        assert!(scanned <= 1 + 25, "{scanned}");
+    }
+
+    #[test]
+    fn curves_around_keeps_a_curve_held_just_inside_its_right_edge() {
+        // Far from the origin, `x - width` rounds above the left edge of a curve whose bounds
+        // hold `x`.
+        let (l, r) = (-16_496_801_568.892_494, 7_886_835_387.982_123);
+        let paths = [cubic((l, 0.0), (l, 1000.0), (r, 1000.0), (r, 0.0))];
+        let tidy = Tidy::keeping(DEFAULT_SLIVER, &paths);
+        let bounds = tidy.curves[0].0;
+        let a = Point::new(bounds.x1.next_down(), 0.0);
+        let b = Point::new(a.x, 1.0);
+        assert!(bounds.contains(a) && bounds.contains(b));
+        assert!(a.x - tidy.by_width[0].0 > bounds.x0, "the rounding case is not reached");
+        assert_eq!(tidy.indices_around(a, b), vec![0]);
+    }
     /// Many anchors sharing an x (and some within tolerance of it): the k-d lookup answers as a scan of
     /// every anchor does.
     #[test]

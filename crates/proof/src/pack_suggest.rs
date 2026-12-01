@@ -17,6 +17,9 @@ use crate::affix_suggest::{COST_MISTYPE, MAX_LETTERS, Tuning, suggest_in};
 /// The shared ranking with the first letter dearer to change.
 const TUNING: Tuning = Tuning { mistype_cost, ..Tuning::DEFAULT };
 
+/// French: upstream's French tuning (where a missing space goes, the French letters) with the first letter dearer to change.
+const FRENCH: Tuning = Tuning { mistype_cost, ..crate::fr::SUGGEST_TUNING };
+
 fn mistype_cost(_: &[char], at: usize, _: char) -> u32 {
     if at == 0 { COST_MISTYPE + 2 } else { COST_MISTYPE }
 }
@@ -29,6 +32,16 @@ const SHORT_WORD: usize = 5;
 
 /// Spelling suggestions for `word` against `d`, best first, at most `max`, in the word's letter case.
 pub(crate) fn suggest(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
+    suggest_tuned(d, word, max, &TUNING)
+}
+
+/// [`suggest`] for French ([`FRENCH`]).
+pub(crate) fn suggest_french(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
+    suggest_tuned(d, word, max, &FRENCH)
+}
+
+/// [`suggest`] with the shared ranking tuned by `tuning`.
+fn suggest_tuned(d: &AffixDict, word: &str, max: usize, tuning: &Tuning) -> Vec<String> {
     let word = word.trim();
     if word.is_empty() || max == 0 || d.is_empty() || word.chars().count() > MAX_LETTERS || word.contains(char::is_whitespace) {
         return Vec::new();
@@ -48,19 +61,19 @@ pub(crate) fn suggest(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
     };
     // The wrong part of a hyphenated word comes first: the shared ranking has no idea of it.
     if word.contains('-') {
-        for s in hyphenated(d, &word, max) {
+        for s in hyphenated(d, &word, max, tuning) {
             add(&mut out, s, true);
         }
     }
     // The elision of a short word that is right with its apostrophe comes first; that of a word that needs a correction too ranks after
     // the two best of the shared ranking.
-    let (sure, mut guesses) = if word.contains(['\'', '-']) { (Vec::new(), Vec::new()) } else { elided(d, &word) };
+    let (sure, mut guesses) = if word.contains(['\'', '-']) { (Vec::new(), Vec::new()) } else { elided(d, &word, tuning) };
     if word.chars().count() <= SHORT_WORD {
         for s in sure {
             add(&mut out, s, true);
         }
     }
-    for (i, s) in suggest_in(d, &word, max, &TUNING).into_iter().enumerate() {
+    for (i, s) in suggest_in(d, &word, max, tuning).into_iter().enumerate() {
         if i == 2 {
             for g in std::mem::take(&mut guesses) {
                 add(&mut out, g, true);
@@ -78,7 +91,7 @@ pub(crate) fn suggest(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
 
 /// The elisions of a word: those the dictionary takes as they stand (`j'ai` for `jai`: sure), and those of a word that also needs a
 /// correction (`d'accord` for `dacord`: `acord` is not a word, its first suggestion is).
-fn elided(d: &AffixDict, word: &str) -> (Vec<String>, Vec<String>) {
+fn elided(d: &AffixDict, word: &str, tuning: &Tuning) -> (Vec<String>, Vec<String>) {
     let lower = word.to_lowercase();
     let (mut sure, mut out) = (Vec::new(), Vec::new());
     for head in d.elisions().into_iter().filter(|h| h.chars().count() <= MAX_ELIDED) {
@@ -96,7 +109,7 @@ fn elided(d: &AffixDict, word: &str) -> (Vec<String>, Vec<String>) {
         if rest.chars().count() < 3 {
             continue;
         }
-        for s in suggest_in(d, rest, 2, &TUNING) {
+        for s in suggest_in(d, rest, 2, tuning) {
             let candidate = format!("{h}'{}", s.replace('’', "'"));
             if !s.contains(' ') && d.can_suggest(&candidate) {
                 out.push(candidate);
@@ -107,13 +120,13 @@ fn elided(d: &AffixDict, word: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// A hyphenated word with one wrong part: the part is corrected and the word put together again, if the dictionary takes it.
-fn hyphenated(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
+fn hyphenated(d: &AffixDict, word: &str, max: usize, tuning: &Tuning) -> Vec<String> {
     let parts: Vec<&str> = word.split('-').collect();
     let wrong: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.chars().count() > 1 && !d.check(p)).map(|(i, _)| i).collect();
     let [k] = wrong.as_slice() else { return Vec::new() };
     let Some(part) = parts.get(*k) else { return Vec::new() };
     let mut out = Vec::new();
-    for s in suggest_in(d, part, max, &TUNING) {
+    for s in suggest_in(d, part, max, tuning) {
         let s = s.replace('’', "'");
         let rebuilt: Vec<&str> = parts.iter().enumerate().map(|(i, p)| if i == *k { s.as_str() } else { p }).collect();
         let joined = rebuilt.join("-");
@@ -164,7 +177,7 @@ mod tests {
         assert!(suggest(&d, "il-t-parlle", 3).iter().any(|s| s == "il-t-parle"), "{:?}", suggest(&d, "il-t-parlle", 3));
         assert!(suggest(&d, "rendez-vou", 3).iter().any(|s| s == "rendez-vous"), "{:?}", suggest(&d, "rendez-vou", 3));
         // Two wrong parts are left to the shared ranking.
-        assert!(hyphenated(&d, "rendzz-vou", 3).is_empty());
+        assert!(hyphenated(&d, "rendzz-vou", 3, &TUNING).is_empty());
     }
 
     #[test]

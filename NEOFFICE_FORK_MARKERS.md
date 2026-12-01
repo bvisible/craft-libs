@@ -10,15 +10,43 @@ picture of what is ours and why.
 
 ## Base of the divergence
 
-Last upstream merge: `storytold/craft-libs` `main` at `c6db9e8` (2026-11-12, 824 commits after the previous base
-`ea1fbeb` of 2026-11-02). `git merge-base HEAD upstream/main` gives the base the marker check (CI "Neoffice fork
-markers") compares against. That merge changed none of upstream's code and none of ours: the workspace stays on egui 0.37
-(on upstream's own `[patch]` of the storytold egui fork, same revision), and upstream's moves of the previous weeks touch
-neither crate of ours (`craft_update::install_package` gained a `bundle` parameter and `craft_text`'s `Dictionary::to_bytes`
-returns a `Result`; our crates call neither). Three files conflicted, each because both sides appended to the same place:
-`Cargo.toml` (our two workspace dependency lines kept beside upstream's new crates), `README.md` (our two crate entries
-kept beside upstream's new ones) and `Cargo.lock` (upstream's taken, then `cargo check` wrote our two entries back).
-Upstream's README lists `craft-mesh` with a duplicated line (a defect of theirs, left as it came).
+Last upstream merge: `storytold/craft-libs` `main` at `d73e274` (2026-12-01, 8 145 commits after the previous base `c6db9e8` of
+2026-11-12). `git merge-base HEAD upstream/main` gives the base the marker check (CI "Neoffice fork markers") compares against.
+
+That merge changed none of our two crates: the workspace stays on egui 0.37 (upstream's `[patch]` of the storytold egui fork moved
+from `6d518fc` to `07c2053`, same version) and `craft-ai-core`, which `craft-nora` reads behind `ai-core`, kept what we use. What it
+asked for:
+
+- `crates/proof`: upstream split `affix.rs` into `affix/` (`build`, `check`, `compact`, `compound`, `flags`, `forms`, `parse`, `tests`),
+  `hunspell.rs` into `hunspell/` (`decode`, `search`) and the crate root into `languages.rs` and `user_dict.rs`, and added French of its own
+  (`fr/`: elisions, accent-oriented suggestions, French grammar and typography). Our changes were carried to the new places, each still
+  marked (see "2026-11-12" below), and French now takes upstream's checks with ours on top (see "2026-12-01" below).
+- `Cargo.lock`: upstream's taken, then `cargo check` wrote our entries back. `README.md`: our two crate entries kept beside upstream's new
+  `craft-pages`.
+- `.github/workflows/workspace.yml` and `nightly.yml` (new upstream): their `schedule` is commented out. Scheduled runs go to the default
+  branch, which is `version-15` in this fork, so upstream's full gate and nightly tests would run several times a day here.
+
+The previous merge (`c6db9e8`, 2026-11-12, 824 commits after `ea1fbeb`) changed none of upstream's code and none of ours; three files
+conflicted because both sides appended to the same place (`Cargo.toml`, `README.md`, `Cargo.lock`).
+
+## 2026-12-01: French in `craft-proof`, upstream's and ours
+
+Upstream now has French of its own (`crates/proof/src/fr/`). Where it covers what the fork had added, upstream's is taken; where the
+fork's measured better or covers more, the fork's stays, on top of upstream's:
+
+- **Spelling** (`pack_lang::is_correct`): upstream's `fr::check` (elisions written by the dictionary, a user word after an elision,
+  hyphenated words), or else the fork's `decorated` (a unit's exponent `km²`, an elision before an acronym or a number `l'OTAN`, `l'2e`,
+  and the same inside a hyphenated word `d'OTAN-café`); a hyphenated French word never has an empty part (`maison--école`), as upstream's.
+- **Suggestions** (`pack_suggest::suggest_french`): the fork's ranking (the elision of a short word first, an elision with a correction,
+  the wrong part of a hyphenated word, the first letter dearer to change) with upstream's French tuning (`fr::SUGGEST_TUNING`: where a
+  missing space goes, the French letters). On NeoDoc's list of 188 real mistakes with Grammalecte 7.7, the right word comes first for
+  89.9 % (86.7 % before the merge; upstream's `fr::suggest_in` alone: 89.4 %, but 36 % instead of 73 % on the short words missing their
+  apostrophe), in the first three for 97.3 % (96.8 % before).
+- **Grammar** (`fr_grammar::check`): upstream's French checks (`fr::grammar::check_in`: spaces French typography wants before `:` `;`
+  `!` `?` and inside `« »`, French quotes, repeated words, capitals, elisions), for every French locale with or without a dictionary as
+  upstream decided, plus the fork's two spacing checks upstream lacks (a space before a comma or a sentence's full stop, a run of spaces).
+  The repeated-word check is now upstream's: its message is `Mot répété : « le »` with no-break spaces.
+- The fork's `fra`/`fre` (ISO 639-2) stay: upstream still reads them as unknown languages.
 
 ## What the fork adds
 
@@ -65,13 +93,16 @@ each change is its own commit, marked `//// Neoffice`, and can be proposed upstr
   DEFLATE; nothing is parsed before the first check and the regions of a language (`fr-FR`, `fr-CH`) share one parsed dictionary.
   `pack_lang.rs` chooses the source: the user's dictionaries folders, then the embedded dictionary, then installed packs and the system's
   (an unreadable folder file leaves its reason and the embedded one serves); one thread reads a dictionary at a time.
-- `affix.rs`: a prefix's continuation classes license suffixes (`watts`: `watt/Um` and `PFX Um 0 0/S.`); a word in capitals with an apostrophe is the
+- the affix engine (since the merge of 2026-12-01 in `affix/check.rs`, `affix/forms.rs`, `affix/flags.rs` and `affix.rs`, its tests in
+  `affix/tests.rs`): a prefix's continuation classes license suffixes (`watts`: `watt/Um` and `PFX Um 0 0/S.`); a word in capitals with an apostrophe is the
   elided form of a capitalized stem (`L'ALLEMAGNE`); a `KEEPCASE` homonym no longer locks the stem's other homonyms (`Bit`, `Bar`, `Pi`); `adds_prefix` and
   `elisions` read the elisions a dictionary writes as prefixes.
 - `pack_lang.rs`: a unit's exponent (`km²`) and an elision before an acronym or the user's word (`l'OTAN`, `d'Apple`) are not mistakes.
 - `pack_suggest.rs` (added file): suggestions for a pack language with the first letter dearer to change, an elision of a word to correct
   (`dacord`) and the wrong part of a hyphenated word (`parle-t-ill`).
 - `fr_grammar.rs` (added file) and `lang.rs`/`lib.rs`: French repeated-word and spacing checks with French messages; `fra` and `fre` are French.
+  Since the merge of 2026-12-01 the repeated words are upstream's and `fr_grammar.rs` keeps the spacing checks only; `embedded.rs` reloads the
+  pack languages through `languages::reload_pack_dictionaries` and clears the load errors through `hunspell/search.rs`.
 
 Upstream's tests that take `fr-FR` for a language with no dictionary fail on a machine that has a system French dictionary (the engine now reads
 the Mac's `fr-FR`); they pass on CI and with an empty `HOME`.

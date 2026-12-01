@@ -1,6 +1,7 @@
 //! Media references in interchange documents: `file://` URLs, absolute and relative paths.
 //!
 //! Lexical only (no file system access): a document read on one machine names media on another.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 fn is_windows_abs(p: &str) -> bool {
     let b = p.as_bytes();
@@ -33,7 +34,14 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn percent_encode_path(s: &str) -> String {
+/// Decode percent escapes in a URI path, including a relative media locator.
+/// Invalid escapes remain literal and invalid UTF-8 is replaced.
+pub fn decode_uri_path(path: &str) -> String {
+    percent_decode(path)
+}
+
+/// Percent-encode a URI path while preserving path separators.
+pub fn encode_uri_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &c in s.as_bytes() {
         if c.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&c) {
@@ -82,11 +90,11 @@ pub fn path_to_file_url(path: &str, localhost: bool) -> String {
     };
     let host = if localhost { "localhost" } else { "" };
     if is_windows_abs(&p) {
-        format!("file://{host}/{}", percent_encode_path(&p))
+        format!("file://{host}/{}", encode_uri_path(&p))
     } else if let Some(unc) = p.strip_prefix("//") {
-        format!("file://{}", percent_encode_path(unc))
+        format!("file://{}", encode_uri_path(unc))
     } else {
-        format!("file://{host}{}", percent_encode_path(&p))
+        format!("file://{host}{}", encode_uri_path(&p))
     }
 }
 
@@ -164,7 +172,7 @@ pub fn resolve_url(reference: &str, base_dir: Option<&str>) -> String {
 
 /// A relative path written as a URL (the inverse of [`resolve_url`]'s decoding).
 pub fn relative_url(path: &str) -> String {
-    percent_encode_path(path)
+    encode_uri_path(path)
 }
 
 /// Resolve a media reference from a document: file URLs become paths, relative paths are joined to
@@ -216,10 +224,11 @@ pub fn extension(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use craft_ui::testing::trial;
 
-    #[test]
+    #[trial]
     fn percent_decode_requires_hex_digits() {
         assert_eq!(file_url_to_path("file:///a/100%+5x.mov"), "/a/100%+5x.mov");
         assert_eq!(file_url_to_path("file:///a/100%-1x.mov"), "/a/100%-1x.mov");
@@ -227,7 +236,7 @@ mod tests {
         assert_eq!(file_url_to_path("file:///a/b%20c.mov"), "/a/b c.mov");
     }
 
-    #[test]
+    #[trial]
     fn urls() {
         assert_eq!(file_url_to_path("file://localhost/Users/me/My%20Clip.mov"), "/Users/me/My Clip.mov");
         assert_eq!(file_url_to_path("file:///C:/Media/a.mxf"), "C:/Media/a.mxf");
@@ -242,7 +251,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[trial]
     fn file_url_localhost_prefix_host_is_kept() {
         assert_eq!(file_url_to_path("file://localhost-nas/share/a.mov"), "//localhost-nas/share/a.mov");
         assert_eq!(file_url_to_path("file://LOCALHOSTX/a"), "//LOCALHOSTX/a");
@@ -250,7 +259,7 @@ mod tests {
         assert_eq!(file_url_to_path("file://LocalHost/a"), "/a");
     }
 
-    #[test]
+    #[trial]
     fn paths() {
         assert_eq!(resolve_path("media/a.mov", Some("/proj")), "/proj/media/a.mov");
         assert_eq!(resolve_path("../a.mov", Some("/proj/x/")), "/proj/a.mov");
@@ -267,7 +276,7 @@ mod tests {
 
     /// `join` over the path forms a document folder can take. Each row is (folder, reference,
     /// expected, the rule it shows).
-    #[test]
+    #[trial]
     fn relative_references_join_their_folder() {
         const ROWS: &[(&str, &str, &str, &str)] = &[
             // POSIX, absolute
@@ -313,7 +322,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[trial]
     fn unicode_file_urls_do_not_panic_or_lose_the_path() {
         for (url, path) in [("file://srv/日本語.mov", "//srv/日本語.mov"), ("file://localhost/media/漢字.mov", "/media/漢字.mov")] {
             assert_eq!(file_url_to_path(url), path);
