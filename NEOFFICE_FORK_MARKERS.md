@@ -10,10 +10,16 @@ picture of what is ours and why.
 
 ## Base of the divergence
 
-Last upstream merge: `storytold/craft-libs` `main` at `d73e274` (2026-12-01, 8 145 commits after the previous base `c6db9e8` of
-2026-11-12). `git merge-base HEAD upstream/main` gives the base the marker check (CI "Neoffice fork markers") compares against.
+Last upstream merge: `storytold/craft-libs` at `c09cc994` (2026-12-24, 9 631 commits after the previous base `d73e274` of 2026-12-01): the
+commit WordCraft v0.22.0 pins, not the head of `main`, so that NeoDoc's `craft-proof` and Nora's two crates are of the same revision as
+the interface framework it is built on. `git merge-base HEAD upstream/main` gives the base the marker check (CI "Neoffice fork markers")
+compares against.
 
-That merge changed none of our two crates: the workspace stays on egui 0.37 (upstream's `[patch]` of the storytold egui fork moved
+Only `crates/proof` conflicted (`affix/flags.rs`, `lang.rs`, `pack_lang.rs`): upstream added Hungarian
+and suggestions for Dutch elisions. Ours was carried over it: French and the other pack languages keep
+`pack_suggest`, Dutch takes upstream's elisions. `craft-nora` and `craft-nora-ui` build unchanged on upstream's newer egui fork.
+
+The merge before it (`d73e274`, 2026-12-01, 8 145 commits after `c6db9e8` of 2026-11-12) changed none of our two crates: the workspace stays on egui 0.37 (upstream's `[patch]` of the storytold egui fork moved
 from `6d518fc` to `07c2053`, same version) and `craft-ai-core`, which `craft-nora` reads behind `ai-core`, kept what we use. What it
 asked for:
 
@@ -26,7 +32,7 @@ asked for:
 - `.github/workflows/workspace.yml` and `nightly.yml` (new upstream): their `schedule` is commented out. Scheduled runs go to the default
   branch, which is `version-15` in this fork, so upstream's full gate and nightly tests would run several times a day here.
 
-The previous merge (`c6db9e8`, 2026-11-12, 824 commits after `ea1fbeb`) changed none of upstream's code and none of ours; three files
+The one before (`c6db9e8`, 2026-11-12, 824 commits after `ea1fbeb`) changed none of upstream's code and none of ours; three files
 conflicted because both sides appended to the same place (`Cargo.toml`, `README.md`, `Cargo.lock`).
 
 ## 2026-12-01: French in `craft-proof`, upstream's and ours

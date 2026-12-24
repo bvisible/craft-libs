@@ -16,6 +16,8 @@ pub struct NavigationOptions {
     pub zoom_resizes_windows: bool,
     /// General, Zoom Clicked Point to Center: a Zoom tool click centres the clicked point. Off.
     pub zoom_clicked_point_to_center: bool,
+    /// A Zoom tool zoom-out click at the minimum steps up once. Off.
+    pub zoom_out_click_toggles_minimum: bool,
     /// Tools, Enable Flick Panning: a Hand drag released while moving glides on. On.
     pub flick_panning: bool,
     /// Tools, Overscroll: the view may scroll the document past the canvas edge. Off.
@@ -24,6 +26,8 @@ pub struct NavigationOptions {
     pub scrubby_zoom: bool,
     /// The Hand tool's Scroll All Windows option: a Hand drag scrolls every open document's view by the same amount. Off.
     pub scroll_all_windows: bool,
+    /// Holding H below Fit shows a temporary fitted view with no overview frame. Off.
+    pub birds_eye_below_fit: bool,
     /// Enhanced Controls, Zoom with Trackpad Pinch. On.
     pub pinch_zooms: bool,
     /// Enhanced Controls, Rotate View with Trackpad. Off.
@@ -50,6 +54,8 @@ pub struct NavigationOptions {
     pub middle_button: craft_behavior::MiddleButton,
     /// The middle-button scroll runs the other way. Off.
     pub invert_middle: bool,
+    /// Wheel and pinch zoom run the other way, on a canvas without a view too. Off.
+    pub invert_wheel_zoom: bool,
     /// How a middle-button autoscroll feels under [`MiddleButton::AutoScroll`]. [`MiddleAutoscrollFeel::Edge`].
     pub middle_autoscroll: MiddleAutoscrollFeel,
     /// A wheel or pinch zoom with the pointer off the document (on the pasteboard) keeps the point under the pointer
@@ -98,10 +104,12 @@ impl Default for NavigationOptions {
             animated_zoom: true,
             zoom_resizes_windows: false,
             zoom_clicked_point_to_center: false,
+            zoom_out_click_toggles_minimum: false,
             flick_panning: true,
             overscroll: false,
             scrubby_zoom: true,
             scroll_all_windows: false,
+            birds_eye_below_fit: false,
             pinch_zooms: true,
             trackpad_rotate: false,
             touch_gestures: true,
@@ -114,6 +122,7 @@ impl Default for NavigationOptions {
             touchpad_glide: false,
             middle_button: craft_behavior::MiddleButton::default(),
             invert_middle: false,
+            invert_wheel_zoom: false,
             middle_autoscroll: MiddleAutoscrollFeel::Edge,
             zoom_at_pointer_off_document: false,
         }

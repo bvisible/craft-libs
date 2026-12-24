@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::affix::AffixDict;
-// //// Neoffice — suggestions moved to `pack_suggest`, which has the tuning.
+// //// Neoffice — for Dutch alone (`dutch_suggestions`): the other languages' suggestions are in `pack_suggest`, which has the tuning.
+use crate::affix_suggest::Tuning;
 use crate::lang::PackLocale;
 
 /// The memory budget of the loaded dictionaries, in estimated bytes.
@@ -418,10 +419,8 @@ fn parse(locale: PackLocale, source: &Source) -> (Arc<AffixDict>, Option<PathBuf
     // //// Neoffice — what each source reads (it was one `load` of the files found).
     match source {
         Source::Embedded(e) => embedded(e),
-        Source::None => {
-            crate::hunspell::clear_load_error(key);
-            (Arc::default(), None, 0)
-        }
+        // //// Neoffice — no file and no dictionary handed over: upstream's Language packs built into the program, if any.
+        Source::None => embedded_dictionary(crate::data::PACKS, &names, key).unwrap_or_else(|| (Arc::default(), None, 0)),
         // //// Neoffice — installed files, as `load` read them, with the embedded dictionary as a fallback.
         Source::Files(aff, dic) => {
             let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
@@ -444,6 +443,28 @@ fn parse(locale: PackLocale, source: &Source) -> (Arc<AffixDict>, Option<PathBuf
             }
         }
     }
+}
+
+/// Select an embedded dictionary with the same regional fallback as installed packs.
+fn embedded_dictionary(table: &[crate::packs::EmbeddedPack], names: &[String], key: &str) -> Option<(Arc<AffixDict>, Option<PathBuf>, u64)> {
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let packs = crate::packs::embedded_spelling_in(table, &refs);
+    if packs.is_empty() {
+        crate::hunspell::clear_load_error(key);
+    }
+    for pack in packs {
+        let read = crate::hunspell::decode(pack.aff, pack.dic)
+            .and_then(|(a, d)| AffixDict::from_hunspell(&a, &d, &[]))
+            .and_then(|dictionary| if dictionary.is_empty() { Err("dictionary contains no words".into()) } else { Ok(dictionary) });
+        let source = PathBuf::from(format!("<embedded Language pack {}>", pack.locale));
+        match crate::hunspell::note_load(key, &source, read) {
+            Ok(d) => {
+                return Some((Arc::new(d), None, (pack.aff.len() as u64).saturating_add(pack.dic.len() as u64).saturating_mul(BYTES_PER_FILE_BYTE)));
+            }
+            Err(e) => log::warn!("{} spelling: {e}", pack.locale),
+        }
+    }
+    None
 }
 
 /// Is a dictionary for `locale` available (its spelling is checked)?
@@ -487,12 +508,8 @@ pub(crate) fn is_correct(word: &str, locale: PackLocale, opts: &crate::Options) 
             || decorated(&d, w, opts, &known)
             || (w.contains('-') && w.split('-').all(|p| !p.is_empty() && (p.chars().count() <= 1 || part(p))));
     }
-    // //// Neoffice — `part`: each part of a hyphenated word, with what decorates it set aside.
-    if w.contains('-') && !part(w) {
-        return w.split('-').all(|p| p.chars().count() <= 1 || part(p));
-    }
-    // //// Neoffice — `part`: the word itself, with what decorates it set aside.
-    part(w)
+    // //// Neoffice — `opts`: what decorates a word is set aside there too.
+    check_word(&d, word, w, locale.primary(), opts)
 }
 
 // //// Neoffice — what only decorates a word (see `is_correct`).
@@ -509,7 +526,45 @@ fn decorated(d: &AffixDict, w: &str, opts: &crate::Options, known: &dyn Fn(&str)
     if tail.chars().count() < 2 || !(d.adds_prefix(&format!("{head}'")) || d.adds_prefix(&format!("{}'", head.to_lowercase()))) {
         return false;
     }
+    // //// Neoffice — what follows the elision: the user's word, or one the options skip.
     crate::in_user_dictionary(&tail.to_lowercase()) || crate::spelling::word_to_check_in(d, tail, opts).is_none()
+}
+
+/// The hyphenated part of a Dutch elision such as `'s-Hertogenbosch`.
+pub(crate) fn dutch_elision(word: &str) -> bool {
+    matches!(word.as_bytes(), [b's' | b'S' | b't' | b'T', b'-', ..])
+}
+
+// //// Neoffice — `opts`, for `decorated`.
+fn check_word(d: &AffixDict, original: &str, word: &str, language: &str, opts: &crate::Options) -> bool {
+    let known = |w: &str| d.check(w) || crate::in_user_dictionary(&w.to_lowercase());
+    let dutch = language == "nl" && dutch_elision(word);
+    let known_elision = || known(&format!("’{word}")) || known(&format!("'{word}"));
+    if dutch {
+        if original.starts_with('’') {
+            return known_elision();
+        }
+        if original.starts_with('\'') && known_elision() {
+            return true;
+        }
+    }
+    if known(word) {
+        return true;
+    }
+    // A user entry with a straight quote (`'t-proffiel`) may have been added from a quoted word,
+    // so it also accepts the bare word.
+    if dutch && crate::in_user_dictionary(&format!("'{word}").to_lowercase()) {
+        return true;
+    }
+    if matches!(language, "ca" | "nl") && d.explicitly_forbidden(word) {
+        return false;
+    }
+    if dutch && !original.starts_with('\'') && known_elision() {
+        return false;
+    }
+    // //// Neoffice — the word, or each part of a hyphenated one, with what decorates it set aside (`km²`, `d'OTAN`).
+    decorated(d, word, opts, &known)
+        || (word.contains('-') && word.split('-').all(|part| part.chars().count() <= 1 || known(part) || decorated(d, part, opts, &known)))
 }
 
 /// Is `word` directly accepted by `locale`'s dictionary (or the user dictionary), without option
@@ -538,14 +593,73 @@ pub(crate) fn suggest(word: &str, max: usize, locale: PackLocale) -> Vec<String>
     if d.is_empty() {
         return Vec::new();
     }
-    // //// Neoffice — the shared ranking with a dearer first letter, elisions of a word to correct, and a hyphenated word's wrong part
-    // (`crate::pack_suggest`); French with upstream's French tuning.
-    if locale.primary() == "fr" { crate::pack_suggest::suggest_french(&d, word, max) } else { crate::pack_suggest::suggest(&d, word, max) }
+    match locale.primary() {
+        // //// Neoffice — the shared ranking with a dearer first letter, elisions of a word to correct, and a hyphenated word's wrong part
+        // (`crate::pack_suggest`); French with upstream's French tuning. Dutch keeps upstream's elisions.
+        "fr" => crate::pack_suggest::suggest_french(&d, word, max),
+        "nl" => dutch_suggestions(&d, word, max),
+        // //// Neoffice — as above.
+        _ => crate::pack_suggest::suggest(&d, word, max),
+    }
+}
+
+fn dutch_suggestions(d: &AffixDict, word: &str, max: usize) -> Vec<String> {
+    let apostrophe = word.chars().next().filter(|c| matches!(c, '\'' | '’'));
+    let body = word.trim_start_matches(['\'', '’']);
+    if !dutch_elision(body) || max == 0 || body.len() > crate::affix::MAX_WORD_BYTES {
+        return crate::affix_suggest::suggest_in(d, word, max, &Tuning::DEFAULT);
+    }
+    let mut full_forms = [format!("'{body}"), format!("’{body}")];
+    if apostrophe == Some('’') {
+        full_forms.swap(0, 1);
+    }
+    let mut found = Vec::new();
+    if apostrophe.is_none() {
+        found = crate::affix_suggest::suggest_in(d, word, max, &Tuning::DEFAULT);
+        if let Some(full) = full_forms.iter().find(|full| d.can_suggest(full)) {
+            let displayed = d.output(full).into_owned();
+            if displayed != word {
+                found.retain(|suggestion| suggestion != &displayed);
+                found.insert(0, displayed);
+                found.truncate(max);
+            }
+        }
+    }
+    for full in &full_forms {
+        for mut suggestion in crate::affix_suggest::suggest_in(d, full, max - found.len(), &Tuning::DEFAULT) {
+            if let Some(apostrophe) = apostrophe {
+                if let Some(suffix) = suggestion.strip_prefix(['\'', '’']) {
+                    suggestion = format!("{apostrophe}{suffix}");
+                } else if apostrophe == '\'' {
+                    suggestion.insert(0, apostrophe);
+                }
+            }
+            if suggestion != word && !found.contains(&suggestion) {
+                found.push(suggestion);
+            }
+        }
+    }
+    if let Some(apostrophe) = apostrophe {
+        // A straight quote can enclose an ordinary word. A curly apostrophe stays only
+        // when the restored elision is eligible as a dictionary suggestion.
+        for bare in crate::affix_suggest::suggest_in(d, body, max - found.len(), &Tuning::DEFAULT) {
+            let suffix = bare.strip_prefix(['\'', '’']).unwrap_or(&bare);
+            let restored = format!("{apostrophe}{suffix}");
+            let suggestion = if apostrophe == '\'' || d.can_suggest(&restored) || d.can_suggest(&format!("'{suffix}")) { restored } else { bare };
+            if suggestion != word && !found.contains(&suggestion) {
+                found.push(suggestion);
+            }
+        }
+    }
+    found
 }
 
 /// The pack locales whose hyphenation patterns serve a [`crate::ProofLang::Pack`] language: the locale,
 /// then each shorter prefix not past a script subtag (`fr-ca` → `fr`).
 pub(crate) fn hyphenation_locales(locale: PackLocale) -> Vec<String> {
+    if locale.as_str() == crate::lang::LITURGICAL_LATIN {
+        return vec![locale.as_str().to_string()];
+    }
     names(locale).into_iter().filter(|n| !n.contains('_')).map(|n| n.to_ascii_lowercase()).collect()
 }
 
@@ -553,8 +667,132 @@ pub(crate) fn hyphenation_locales(locale: PackLocale) -> Vec<String> {
 mod tests {
     use super::*;
 
+    // //// Neoffice — upstream's tests call `check_word` without the options the fork's `decorated` reads.
+    fn check_word(d: &AffixDict, original: &str, word: &str, language: &str) -> bool {
+        super::check_word(d, original, word, language, &crate::Options::default())
+    }
+
     fn l(t: &str) -> PackLocale {
         PackLocale::new(t).unwrap()
+    }
+
+    #[test]
+    fn spelling_keeps_catalan_forbidden_compounds_and_dutch_apostrophes() {
+        let ca = AffixDict::from_hunspell("SET UTF-8\nFORBIDDENWORD Z\n", "3\ncol·legi\nhome\nhome-home/Z\n", &[]).unwrap();
+        assert!(check_word(&ca, "col·legi", "col·legi", "ca"));
+        for word in ["home-home", "Home-home", "HOME-HOME"] {
+            assert!(!check_word(&ca, word, word, "ca"), "{word}");
+        }
+
+        let nl = AffixDict::from_hunspell("SET UTF-8\nTRY acdefghijklmnopqrstuvwxyz\nREP 1\nREP bosh bosch\n", "1\n's-Hertogenbosch\n", &[]).unwrap();
+        assert!(check_word(&nl, "’s-Hertogenbosch", "s-Hertogenbosch", "nl"));
+        assert!(!check_word(&nl, "’s-Hertogenbosh", "s-Hertogenbosh", "nl"));
+        assert!(!check_word(&nl, "s-Hertogenbosch", "s-Hertogenbosch", "nl"));
+        assert!(dutch_suggestions(&nl, "’s-Hertogenbosh", 5).contains(&"’s-Hertogenbosch".into()));
+        assert!(dutch_suggestions(&nl, "s-Hertogenbosch", 5).contains(&"'s-Hertogenbosch".into()));
+        let nl =
+            AffixDict::from_hunspell("SET UTF-8\nFORBIDDENWORD Z\nREP 1\nREP 't-shrit t-shirt\n", "3\nt-shirt\n't-shirt/Z\nprofiel\n", &[]).unwrap();
+        assert!(check_word(&nl, "t-shirt", "t-shirt", "nl"));
+        assert!(!check_word(&nl, "’t-shirt", "t-shirt", "nl"));
+        assert!(check_word(&nl, "T-profiel", "T-profiel", "nl"));
+        assert!(check_word(&nl, "'T-profiel", "T-profiel", "nl"));
+        assert!(check_word(&nl, "'t-shirt", "t-shirt", "nl"));
+
+        assert!(dutch_suggestions(&nl, "t-shrit", 5).contains(&"t-shirt".into()));
+        let quoted = dutch_suggestions(&nl, "'t-shrit", 5);
+        assert!(quoted.contains(&"'t-shirt".into()));
+        assert!(quoted.iter().all(|word| word.starts_with('\'')));
+        assert!(dutch_suggestions(&nl, "’t-shrit", 5).contains(&"t-shirt".into()));
+    }
+
+    #[test]
+    fn a_straight_quoted_user_entry_does_not_reject_the_bare_dutch_word() {
+        let d = AffixDict::from_hunspell("SET UTF-8\n", "1\nprofiel\n", &[]).unwrap();
+        assert!(!check_word(&d, "t-zqproffiel", "t-zqproffiel", "nl"));
+        crate::add_word("'t-zqproffiel");
+        assert!(check_word(&d, "'T-zqproffiel", "T-zqproffiel", "nl"));
+        assert!(check_word(&d, "t-zqproffiel", "t-zqproffiel", "nl"));
+        crate::remove_word("'t-zqproffiel");
+    }
+
+    #[test]
+    fn dutch_spelling_accepts_dictionary_entries_with_curly_apostrophes() {
+        let d = AffixDict::from_hunspell("SET UTF-8\n", "2\n’s-Hertogenbosch\nHertogenbosch\n", &[]).unwrap();
+        assert!(check_word(&d, "’s-Hertogenbosch", "s-Hertogenbosch", "nl"));
+        assert!(check_word(&d, "'s-Hertogenbosch", "s-Hertogenbosch", "nl"));
+        assert!(!check_word(&d, "s-Hertogenbosch", "s-Hertogenbosch", "nl"));
+        assert_eq!(dutch_suggestions(&d, "s-Hertogenbosch", 1), ["’s-Hertogenbosch"]);
+    }
+
+    #[test]
+    fn dutch_suggestions_correct_the_body_of_a_curly_elision() {
+        let d = AffixDict::from_hunspell("SET UTF-8\n", "1\nt-shirt\n", &[]).unwrap();
+        assert_eq!(dutch_suggestions(&d, "’t-shrit", 1), ["t-shirt"]);
+        assert!(!check_word(&d, "’t-shirt", "t-shirt", "nl"));
+
+        let d = AffixDict::from_hunspell("SET UTF-8\n", "2\nt-shirt\n’t-shirt\n", &[]).unwrap();
+        assert_eq!(dutch_suggestions(&d, "’t-shrit", 1), ["’t-shirt"]);
+        assert!(check_word(&d, "’t-shirt", "t-shirt", "nl"));
+    }
+
+    #[test]
+    fn dutch_elision_suggestions_respect_dictionary_output_conversion() {
+        let d = AffixDict::from_hunspell("SET UTF-8\nOCONV 1\nOCONV ' ’\n", "1\n's-Hertogenbosch\n", &[]).unwrap();
+        assert_eq!(dutch_suggestions(&d, "s-Hertogenbosch", 1), ["’s-Hertogenbosch"]);
+    }
+
+    /// An embedded word list can be loaded without affix rules.
+    #[test]
+    fn embedded_spelling_accepts_a_word_list_with_empty_affixes() {
+        crate::hold_dictionary_tests();
+        let packs = [
+            crate::packs::EmbeddedPack { locale: "hu-hu", aff: b"SET UTF-8\n", dic: b"", patterns: "", nonstandard: "" },
+            crate::packs::EmbeddedPack { locale: "hu", aff: b"", dic: b"1\nplainword\n", patterns: "", nonstandard: "" },
+        ];
+        let (dictionary, _, _) = embedded_dictionary(&packs, &names(l("hu-HU")), "test-embedded-empty-affixes").unwrap();
+        assert!(dictionary.check("plainword") && !dictionary.check("wrongword"));
+    }
+
+    /// A generic language request can use a spelling pack for another region.
+    #[test]
+    fn generic_embedded_spelling_tries_a_different_region() {
+        crate::hold_dictionary_tests();
+        let packs = [
+            crate::packs::EmbeddedPack { locale: "ro-ro", aff: b"", dic: b"1\nwronglanguage\n", patterns: "", nonstandard: "" },
+            crate::packs::EmbeddedPack { locale: "hu-sk", aff: b"", dic: b"1\nregionalword\n", patterns: "", nonstandard: "" },
+        ];
+        let (dictionary, _, _) = embedded_dictionary(&packs, &names(l("hu")), "test-same-language-regional").unwrap();
+        assert!(dictionary.check("regionalword") && !dictionary.check("wronglanguage"));
+    }
+
+    /// Regression: malformed embedded regional spelling falls back to generic.
+    #[test]
+    fn malformed_embedded_regional_spelling_falls_back_to_generic() {
+        crate::hold_dictionary_tests();
+        let packs = [
+            crate::packs::EmbeddedPack { locale: "hu-hu", aff: b"SET UTF-8\n\xff", dic: b"1\nword\n", patterns: "", nonstandard: "" },
+            crate::packs::EmbeddedPack { locale: "hu", aff: b"SET UTF-8\n", dic: b"1\nword\n", patterns: "", nonstandard: "" },
+        ];
+        let (dictionary, _, _) = embedded_dictionary(&packs, &names(l("hu-HU")), "test-embedded-fallback").unwrap();
+        assert!(dictionary.check("word"));
+    }
+    /// A wordless regional dictionary falls back without suppressing spelling or suggestions.
+    #[test]
+    fn empty_embedded_regional_spelling_tries_the_generic_pack() {
+        crate::hold_dictionary_tests();
+        let packs = [
+            crate::packs::EmbeddedPack { locale: "hu-hu", aff: b"SET UTF-8\n", dic: b"0\n", patterns: "", nonstandard: "" },
+            crate::packs::EmbeddedPack { locale: "hu", aff: b"SET UTF-8\n", dic: b"1\nword\n", patterns: "", nonstandard: "" },
+        ];
+        let key = "test-empty-regional-fallback";
+        let names = names(l("hu-HU"));
+        assert!(embedded_dictionary(&packs[..1], &names, key).is_none());
+        assert!(crate::hunspell::load_error(key).unwrap().1.contains("no words"));
+        let (dictionary, file, bytes) = embedded_dictionary(&packs, &names, key).unwrap();
+        assert!(dictionary.check("word") && !dictionary.check("wrongword"));
+        assert!(file.is_none());
+        assert_eq!(bytes, ((packs[1].aff.len() + packs[1].dic.len()) as u64) * BYTES_PER_FILE_BYTE);
+        assert!(crate::hunspell::load_error(key).is_none());
     }
 
     /// Review follow-up (craft-libs#485): a panic inside a check (caught by the app) doesn't leave
