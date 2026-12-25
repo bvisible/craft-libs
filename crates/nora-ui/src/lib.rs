@@ -634,6 +634,10 @@ impl NoraPanel {
                     for shown in cards.iter().filter(|shown| shown.after == Some(index + 1)) {
                         self.card(ui, session, shown, skin, actions);
                     }
+                    // What an earlier turn changed stays under that turn, not under an answer that changed nothing.
+                    if index + 1 < transcript.len() && session.undo_belongs_under(index) {
+                        self.undo_button(ui, session, skin, actions);
+                    }
                 }
                 for shown in cards.iter().filter(|shown| shown.after.is_none_or(|after| after > transcript.len())) {
                     self.card(ui, session, shown, skin, actions);
@@ -663,12 +667,9 @@ impl NoraPanel {
                         actions.push(PanelAction::Send(request.to_string()));
                     }
                 }
-                // What Nora changed can be taken back, right under what she said of it.
-                if session.can_undo() && !session.is_busy() {
-                    let response = pill_with_icon(ui, skin, Icon::Undo, &self.pane_words.undo_change);
-                    if response.on_hover_text(self.labels.undo_hint.as_str()).clicked() {
-                        actions.push(PanelAction::Undo);
-                    }
+                // What the last turn changed: after everything it said.
+                if transcript.len().checked_sub(1).is_some_and(|last| session.undo_belongs_under(last)) {
+                    self.undo_button(ui, session, skin, actions);
                 }
             });
         });
@@ -676,6 +677,18 @@ impl NoraPanel {
         // Asked again next frame while the view is short of the end (something came in the same frame).
         self.scroll_to_end &= at < end - 0.5;
         self.end_offset = end;
+    }
+
+    /// What Nora changed can be taken back, right under what she said of it. Not while she works: she would go on with a
+    /// document that is no longer the one she read.
+    fn undo_button(&self, ui: &mut Ui, session: &NoraSession, skin: &Skin, actions: &mut Vec<PanelAction>) {
+        if session.is_busy() {
+            return;
+        }
+        let response = pill_with_icon(ui, skin, Icon::Undo, &self.pane_words.undo_change);
+        if response.on_hover_text(self.labels.undo_hint.as_str()).clicked() {
+            actions.push(PanelAction::Undo);
+        }
     }
 
     /// The empty page: her sphere, a greeting in Forum, the hint, and the requests on offer.
@@ -1858,6 +1871,32 @@ mod tests {
         // What Nora changed can be taken back, right under what she said.
         let mut h = harness(changed());
         h.run();
+        h.get_by_label("Undo this change").click();
+        h.run();
+        assert_eq!(h.state().actions, vec![PanelAction::Undo]);
+    }
+
+    /// 26.12.2026: after a change, the answer to a mere question (or a refusal) had « Undo this change » under it, as if it
+    /// had changed something. The button stays under the turn that did.
+    #[test]
+    fn undo_stays_under_the_turn_that_changed_something() {
+        let mut nora = changed();
+        let sent = nora.handle(Input::Send("What is in B2?".into()));
+        assert!(!nora.undo_belongs_under(2), "the question is no change");
+        answer(&mut nora, &sent[0], json!({ "thread_id": "t1" }));
+        let polls = nora.handle(Input::Tick { now_ms: 20_010 });
+        let said = json!([{ "role": "assistant", "text": "Done." }, { "role": "assistant", "text": "B2 holds 42." }]);
+        answer(&mut nora, &polls[0], json!({ "messages": said }));
+        answer(&mut nora, &polls[1], json!({ "actions": [] }));
+        nora.handle(Input::Tick { now_ms: 40_000 });
+        assert!(nora.can_undo() && !nora.is_busy());
+        assert_eq!(nora.transcript().len(), 4);
+        assert_eq!((0..4).filter(|at| nora.undo_belongs_under(*at)).collect::<Vec<_>>(), vec![1]);
+
+        let mut h = harness(nora);
+        h.run();
+        let (button, question) = (h.get_by_label("Undo this change").rect(), h.get_by_label_contains("What is in B2?").rect());
+        assert!(button.max.y <= question.min.y, "under the change ({button:?}), above the question ({question:?})");
         h.get_by_label("Undo this change").click();
         h.run();
         assert_eq!(h.state().actions, vec![PanelAction::Undo]);

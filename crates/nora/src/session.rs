@@ -229,6 +229,8 @@ struct Running {
     summary: String,
     /// The user's Undo of Nora's last change.
     undo: bool,
+    /// The turn that asked for it, where its message is in the transcript.
+    turn: usize,
 }
 
 struct Waiting {
@@ -262,7 +264,9 @@ pub struct NoraSession {
     inflight: HashMap<RequestId, Pending>,
     running: HashMap<u64, Running>,
     waiting: Vec<Waiting>,
-    changes: Vec<String>,
+    /// The changes of Nora's that can be taken back, the newest last: what each did, and the turn it was made in (where its
+    /// message is in the transcript).
+    changes: Vec<(usize, String)>,
     /// How the last turn ended: `None` while it runs and before the first message.
     outcome: Option<TurnEnd>,
     /// Set by a Stop until the conversation is reset. The chat has no stop on the server: Nora's agent
@@ -526,6 +530,15 @@ impl NoraSession {
     /// Whether a change Nora made can be undone.
     pub fn can_undo(&self) -> bool {
         !self.changes.is_empty()
+    }
+
+    /// Whether the message at `index` of the transcript ends the turn that made the change an Undo takes back: the panel
+    /// offers it there. Under a later answer (a question about the document, a change that was refused) it would say
+    /// that this answer changed something.
+    pub fn undo_belongs_under(&self, index: usize) -> bool {
+        let Some((turn, _)) = self.changes.last() else { return false };
+        let next = self.transcript.iter().enumerate().skip(turn + 1).find(|(_, message)| message.role == Role::User);
+        index >= *turn && index + 1 == next.map_or(self.transcript.len(), |(at, _)| at)
     }
 
     /// The time at which the host should send the next [`Input::Tick`], when the session is
@@ -1219,6 +1232,7 @@ impl NoraSession {
                 modifies: action.kind.modifies(),
                 summary: action.kind.summary(),
                 undo,
+                turn: self.turn_index,
             },
         );
         self.last_activity_ms = self.now_ms;
@@ -1244,7 +1258,7 @@ impl NoraSession {
         let observation = match result {
             Ok(value) => {
                 if run.modifies && value.get("changed") != Some(&Value::Bool(false)) {
-                    self.changes.push(run.summary);
+                    self.changes.push((run.turn, run.summary));
                 }
                 observation_ok(value)
             }
