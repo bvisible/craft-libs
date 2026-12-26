@@ -120,7 +120,10 @@ pub enum Input {
     /// The answer to an [`Output::Http`].
     Http(HttpResponse),
     /// The result of an [`Output::Document`] the editor ran. An `Ok` object with `"changed": false` says the action
-    /// changed nothing (a command that only reads): it leaves nothing to undo.
+    /// changed nothing (a command that only reads): it leaves nothing to undo. With `"undone": n` beside it, the action
+    /// also took back Nora's `n` newest changes (marks she had placed, that the person refused): they can no longer be
+    /// undone. `n` counts her actions that succeeded in changing the document, not the editor's undo steps, and they may
+    /// be of an earlier turn.
     DocumentResult { id: u64, result: Result<Value, String> },
     /// The user clicked yes or no on a [`Confirmation`].
     Confirm { id: u64, accepted: bool },
@@ -1257,8 +1260,14 @@ impl NoraSession {
         }
         let observation = match result {
             Ok(value) => {
-                if run.modifies && value.get("changed") != Some(&Value::Bool(false)) {
-                    self.changes.push((run.turn, run.summary));
+                if run.modifies {
+                    if value.get("changed") == Some(&Value::Bool(false)) {
+                        // Anything but a count (no field, a negative number, a text) takes nothing back.
+                        let undone = value.get("undone").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+                        self.changes.truncate(self.changes.len().saturating_sub(undone));
+                    } else {
+                        self.changes.push((run.turn, run.summary));
+                    }
                 }
                 observation_ok(value)
             }

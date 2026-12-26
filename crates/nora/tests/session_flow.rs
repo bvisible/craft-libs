@@ -1696,3 +1696,62 @@ fn a_dictation_is_asked_in_the_language_of_the_editor() {
     assert_eq!(call.body["language"], "de", "only a two-letter code is taken, the rest leaves the last one");
     assert_eq!(call.body["mime"], "audio/webm");
 }
+
+/// Has Nora type once in the document, in the turn under way; the editor answers `result`.
+fn type_once(nora: &mut NoraSession, now: u64, callback: &str, result: Value) {
+    let action = json!([{"action": "doc_type_text", "text": "x", "callback_id": callback}]);
+    let played = poll(nora, now, json!([]), action);
+    let id = documents(&played)[0].id;
+    nora.handle(Input::DocumentResult { id, result: Ok(result) });
+}
+
+/// Marks Nora placed and the person refused: she takes them away, and the document is as it was. The action that did it
+/// changed nothing in the end, and says how many of her changes it took back (`undone`).
+#[test]
+fn changes_an_action_took_back_can_no_longer_be_undone() {
+    let mut nora = started();
+    type_once(&mut nora, 10, "c1", json!({"ok": true}));
+    assert!(nora.can_undo());
+    type_once(&mut nora, 5_000, "c2", json!({"changed": false, "undone": 1}));
+    assert!(!nora.can_undo(), "the only change is gone");
+
+    // More than there is: nothing left, and no panic.
+    type_once(&mut nora, 10_000, "c3", json!({"ok": true}));
+    type_once(&mut nora, 15_000, "c4", json!({"changed": false, "undone": u64::MAX}));
+    assert!(!nora.can_undo());
+
+    // Without a count that reads as one, or from an action that did change something, nothing is taken back.
+    for (at, answer) in [
+        json!({"changed": false}),
+        json!({"changed": false, "undone": 0}),
+        json!({"changed": false, "undone": -1}),
+        json!({"changed": false, "undone": "1"}),
+        json!({"changed": false, "undone": null}),
+        json!({"ok": true, "undone": 1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut nora = started();
+        type_once(&mut nora, 10, "d1", json!({"ok": true}));
+        type_once(&mut nora, 5_000, "d2", answer.clone());
+        assert!(nora.can_undo(), "case {at}: {answer}");
+    }
+}
+
+/// The Undo then goes back under the turn of the change that is left, even when the marks were of a later turn.
+#[test]
+fn undo_goes_back_under_the_turn_of_the_change_that_is_left() {
+    let mut nora = started();
+    type_once(&mut nora, 10, "c1", json!({"ok": true}));
+    poll(&mut nora, 5_000, json!([{"role": "assistant", "text": "First."}]), json!([]));
+    nora.handle(Input::Tick { now_ms: 60_000 });
+    let sent = nora.handle(Input::Send("Another".into()));
+    let start = request_to(&sent, protocol::POST_MESSAGE).clone();
+    nora.handle(ok(&start, json!({"thread_id": "t1"})));
+    type_once(&mut nora, 60_010, "c2", json!({"ok": true}));
+    let under = |nora: &NoraSession| (0..nora.transcript().len()).filter(|at| nora.undo_belongs_under(*at)).collect::<Vec<_>>();
+    assert_eq!(under(&nora), vec![2], "the newest change is of the second turn");
+    type_once(&mut nora, 65_000, "c3", json!({"changed": false, "undone": 1}));
+    assert_eq!(under(&nora), vec![1], "the first turn's change can still be undone, there");
+}
