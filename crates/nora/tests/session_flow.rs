@@ -645,6 +645,73 @@ fn a_change_can_be_undone_once() {
     assert!(nora.handle(Input::UndoLast).is_empty());
 }
 
+/// Plays two changes in the current turn of `nora`, both done by the editor.
+fn two_changes(nora: &mut NoraSession, now: u64, ids: [&str; 2]) {
+    let actions: Vec<Value> =
+        ids.iter().map(|id| json!({"action": "doc_execute", "command": "format.bold", "params": {}, "callback_id": id})).collect();
+    let mut pending: Vec<DocumentCall> = documents(&poll(nora, now, json!([]), json!(actions))).into_iter().cloned().collect();
+    while let Some(call) = pending.pop() {
+        let next = nora.handle(Input::DocumentResult { id: call.id, result: Ok(json!({})) });
+        pending.extend(documents(&next).into_iter().cloned());
+    }
+}
+
+/// 27.12.2026, NeoGrille in NeoDesk: « Undo this change » took back the last of the actions of the turn only, and left a
+/// table with a column moved and a wrong total. One click takes back the whole turn.
+#[test]
+fn one_undo_takes_back_all_that_the_turn_changed() {
+    let mut nora = started();
+    two_changes(&mut nora, 100, ["a1", "a2"]);
+    let mut undone = Vec::new();
+    let mut outputs = nora.handle(Input::UndoLast);
+    while let Some(call) = documents(&outputs).first().map(|call| (*call).clone()) {
+        assert_eq!(call.kind, DocActionKind::Undo);
+        undone.push(call.id);
+        outputs = nora.handle(Input::DocumentResult { id: call.id, result: Ok(json!({"undone": 1})) });
+    }
+    assert_eq!(undone.len(), 2, "both actions of the turn, one after the other");
+    assert!(!nora.can_undo());
+}
+
+/// A click takes back the last turn that changed something, never the one before it.
+#[test]
+fn an_undo_leaves_the_changes_of_the_turn_before() {
+    let mut nora = started();
+    two_changes(&mut nora, 100, ["c1", "c2"]);
+    let sent = nora.handle(Input::Send("Encore".into()));
+    let post = request_to(&sent, protocol::POST_MESSAGE).clone();
+    nora.handle(ok(&post, json!({"thread_id": "t1"})));
+    two_changes(&mut nora, 60_000, ["c3", "c4"]);
+    let mut undone = 0;
+    let mut outputs = nora.handle(Input::UndoLast);
+    while let Some(call) = documents(&outputs).first().map(|call| (*call).clone()) {
+        undone += 1;
+        outputs = nora.handle(Input::DocumentResult { id: call.id, result: Ok(json!({"undone": 1})) });
+    }
+    assert_eq!(undone, 2);
+    assert!(nora.can_undo(), "the first turn's changes can still be taken back, by a click of their own");
+}
+
+/// The person took a change back: the next message says so, once, or Nora answers that the change is there already.
+#[test]
+fn the_message_after_an_undo_says_that_the_change_is_gone() {
+    let said = |nora: &mut NoraSession, text: &str| {
+        let sent = nora.handle(Input::Send(text.into()));
+        let context = request_to(&sent, protocol::POST_MESSAGE).body["context"].as_str().unwrap_or_default().to_string();
+        nora.handle(Input::Cancel);
+        serde_json::from_str::<Value>(&context).unwrap()["undone"].clone()
+    };
+    let mut nora = started();
+    two_changes(&mut nora, 100, ["b1", "b2"]);
+    nora.handle(Input::Cancel);
+    let mut outputs = nora.handle(Input::UndoLast);
+    while let Some(call) = documents(&outputs).first().map(|call| (*call).clone()) {
+        outputs = nora.handle(Input::DocumentResult { id: call.id, result: Ok(json!({"undone": 1})) });
+    }
+    assert_eq!(said(&mut nora, "Surligne la ligne du loyer"), json!(true));
+    assert_eq!(said(&mut nora, "Merci"), Value::Null, "said once");
+}
+
 /// An action the editor reports as having changed nothing (a command that only reads) leaves nothing to undo: the
 /// Undo button would otherwise stay on for a change that is not there.
 #[test]

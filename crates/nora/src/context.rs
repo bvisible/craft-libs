@@ -65,12 +65,16 @@ pub struct PageContext {
     pub surface: String,
     pub app: AppKind,
     pub document: DocumentInfo,
+    /// The person took back what Nora last changed in the document (the panel's Undo). The session sets it on the message
+    /// that follows: she would otherwise answer from the conversation, which says her change is there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
 }
 
 impl PageContext {
     /// The context of an editor showing `document`.
     pub fn editor(app: AppKind, document: DocumentInfo) -> Self {
-        PageContext { surface: "editor".into(), app, document }
+        PageContext { surface: "editor".into(), app, document, undone: false }
     }
 
     /// The JSON text Nora expects in the `context` parameter (a string, not an object).

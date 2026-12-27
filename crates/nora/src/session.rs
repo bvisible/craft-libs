@@ -130,7 +130,7 @@ pub enum Input {
     /// The user stopped Nora (the Stop button). Nothing to stop does nothing; see
     /// [`NoraSession::stopped`].
     Cancel,
-    /// The user clicked Undo.
+    /// The user clicked Undo: all that Nora changed in the turn of her last change is taken back.
     UndoLast,
     /// The user started a new conversation.
     Reset,
@@ -232,7 +232,7 @@ struct Running {
     summary: String,
     /// The user's Undo of Nora's last change.
     undo: bool,
-    /// The turn that asked for it, where its message is in the transcript.
+    /// The turn that asked for it, where its message is in the transcript; for an Undo, the turn whose change it takes back.
     turn: usize,
 }
 
@@ -270,6 +270,8 @@ pub struct NoraSession {
     /// The changes of Nora's that can be taken back, the newest last: what each did, and the turn it was made in (where its
     /// message is in the transcript).
     changes: Vec<(usize, String)>,
+    /// The person took back changes of Nora's since their last message: the next one says so ([`PageContext::undone`]).
+    taken_back: bool,
     /// How the last turn ended: `None` while it runs and before the first message.
     outcome: Option<TurnEnd>,
     /// Set by a Stop until the conversation is reset. The chat has no stop on the server: Nora's agent
@@ -365,6 +367,7 @@ impl NoraSession {
             running: HashMap::new(),
             waiting: Vec::new(),
             changes: Vec::new(),
+            taken_back: false,
             outcome: None,
             refuse_older_actions: false,
             cards: Vec::new(),
@@ -601,9 +604,11 @@ impl NoraSession {
         self.work_open = false;
         self.frozen_seen = false;
         self.action_allowance_ms = 0;
+        let mut context = self.context.clone();
+        context.undone = std::mem::take(&mut self.taken_back);
         let request = match self.thread_id.clone() {
-            Some(thread) => self.request(protocol::POST_MESSAGE, post_message_body(&thread, &text, &self.context), Pending::Send),
-            None => self.request(protocol::START_OR_RESUME_THREAD, start_thread_body(&text, &self.context), Pending::Send),
+            Some(thread) => self.request(protocol::POST_MESSAGE, post_message_body(&thread, &text, &context), Pending::Send),
+            None => self.request(protocol::START_OR_RESUME_THREAD, start_thread_body(&text, &context), Pending::Send),
         };
         out.push(request);
         out.push(Output::Changed);
@@ -1222,6 +1227,10 @@ impl NoraSession {
     }
 
     fn run_document(&mut self, action: DocAction, out: &mut Vec<Output>) {
+        self.run_document_of(self.turn_index, action, out);
+    }
+
+    fn run_document_of(&mut self, turn: usize, action: DocAction, out: &mut Vec<Output>) {
         if action.kind.acts() {
             self.turn_marks.entry(self.turn_index).or_default().acted = true;
         }
@@ -1235,7 +1244,7 @@ impl NoraSession {
                 modifies: action.kind.modifies(),
                 summary: action.kind.summary(),
                 undo,
-                turn: self.turn_index,
+                turn,
             },
         );
         self.last_activity_ms = self.now_ms;
@@ -1267,6 +1276,15 @@ impl NoraSession {
                         self.changes.truncate(self.changes.len().saturating_sub(undone));
                     } else {
                         self.changes.push((run.turn, run.summary));
+                    }
+                }
+                if run.undo {
+                    self.taken_back = true;
+                    // The button is under a turn: one click takes back all that turn changed, one action after the
+                    // other (the editor undoes one at a time). Half of it would leave a document nobody asked for: a
+                    // table whose cell was moved and not filled again, a total that is wrong.
+                    if self.changes.last().is_some_and(|(turn, _)| *turn == run.turn) {
+                        self.on_undo(out);
                     }
                 }
                 observation_ok(value)
@@ -1303,8 +1321,8 @@ impl NoraSession {
     }
 
     fn on_undo(&mut self, out: &mut Vec<Output>) {
-        if self.changes.pop().is_some() {
-            self.run_document(DocAction { callback_id: None, kind: DocActionKind::Undo }, out);
+        if let Some((turn, _)) = self.changes.pop() {
+            self.run_document_of(turn, DocAction { callback_id: None, kind: DocActionKind::Undo }, out);
             out.push(Output::Changed);
         }
     }
@@ -1328,6 +1346,7 @@ impl NoraSession {
         self.running.clear();
         self.waiting.clear();
         self.changes.clear();
+        self.taken_back = false;
         self.turn_marks.clear();
         self.outcome = None;
         self.refuse_older_actions = false;
