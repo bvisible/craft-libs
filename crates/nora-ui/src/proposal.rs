@@ -19,7 +19,9 @@
 use std::time::Duration;
 
 use craft_nora::proposal::{self, FieldKind, Piece, Proposal, Reply};
-use egui::{Align, Button, Color32, CornerRadius, Frame, Key, Label, Layout, Margin, Painter, Rect, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use egui::{
+    Align, Button, Color32, CornerRadius, Frame, Key, Label, Layout, Margin, Painter, Rect, RichText, Sense, Stroke, TextEdit, TextWrapMode, Ui, vec2,
+};
 
 /// How long a send waits for the person to change their mind, in seconds.
 pub const SEND_DELAY_S: f64 = 5.0;
@@ -162,6 +164,19 @@ pub struct ProposalCard {
     focus: bool,
     /// When the send that waits goes (egui time, seconds).
     send_at: Option<f64>,
+}
+
+/// What stands at the right of the reply's head.
+#[derive(Clone, Copy)]
+enum Part {
+    Send,
+    Edit,
+    Dismiss,
+    /// How many fields are still to fill in.
+    Left,
+    Cancel,
+    /// The seconds before the reply goes.
+    Sending,
 }
 
 impl ProposalCard {
@@ -313,36 +328,72 @@ impl ProposalCard {
             if !to.is_empty() {
                 ui.label(RichText::new(format!("{} {to}", words.to)).size(13.0).color(tone.dim));
             }
-            // In a narrow card the buttons have a line of their own: they were drawn over whom the draft is to.
+            // In a narrow card the buttons have lines of their own, folded where they must be: on the address's line they were
+            // drawn over it, and a line too short for them drew the card out of its place.
             if ui.available_size_before_wrap().x < self.buttons_width(ui, words, missing) {
                 ui.end_row();
+                self.buttons(ui, words, tone, missing, &text, actions, false);
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.buttons(ui, words, tone, missing, &text, actions, true));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(at) = self.send_at {
-                    let left = (at - ui.input(|i| i.time)).max(0.0).ceil() as u32;
-                    if ui.button(words.cancel.as_str()).clicked() {
+        });
+    }
+
+    /// The head's buttons (or the send that waits, and its way back), Send at the right: from the right, or in the line's own order.
+    #[allow(clippy::too_many_arguments)]
+    fn buttons(
+        &mut self,
+        ui: &mut Ui,
+        words: &ProposalWords,
+        tone: &ProposalTone,
+        missing: usize,
+        text: &str,
+        actions: &mut Vec<ProposalAction>,
+        from_right: bool,
+    ) {
+        let mut parts =
+            if self.send_at.is_some() { vec![Part::Cancel, Part::Sending] } else { vec![Part::Send, Part::Edit, Part::Dismiss, Part::Left] };
+        if !from_right {
+            parts.reverse();
+        }
+        let at = self.send_at;
+        for part in parts {
+            match part {
+                Part::Cancel => {
+                    if ui.add(Button::new(words.cancel.as_str()).wrap_mode(TextWrapMode::Extend)).clicked() {
                         self.send_at = None;
                     }
-                    ui.label(RichText::new((words.sending)(left.max(1))).color(tone.body));
-                    return;
                 }
-                let send = Button::new(RichText::new(words.send.as_str()).strong().color(tone.send_text)).fill(tone.send_fill);
-                if ui.add_enabled(missing == 0, send).clicked() {
-                    self.open = None;
-                    self.send_at = Some(ui.input(|i| i.time) + SEND_DELAY_S);
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                Part::Sending => {
+                    let left = at.map_or(0.0, |at| at - ui.input(|i| i.time)).max(0.0).ceil() as u32;
+                    ui.add(Label::new(RichText::new((words.sending)(left.max(1))).color(tone.body)).extend());
                 }
-                if ui.button(words.edit.as_str()).clicked() {
-                    actions.push(ProposalAction::Edit(text.clone()));
+                Part::Send => {
+                    let send = Button::new(RichText::new(words.send.as_str()).strong().color(tone.send_text))
+                        .fill(tone.send_fill)
+                        .wrap_mode(TextWrapMode::Extend);
+                    if ui.add_enabled(missing == 0, send).clicked() {
+                        self.open = None;
+                        self.send_at = Some(ui.input(|i| i.time) + SEND_DELAY_S);
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                    }
                 }
-                if ui.add(Button::new(words.dismiss.as_str()).frame(false)).clicked() {
-                    actions.push(ProposalAction::Dismiss);
+                Part::Edit => {
+                    if ui.add(Button::new(words.edit.as_str()).wrap_mode(TextWrapMode::Extend)).clicked() {
+                        actions.push(ProposalAction::Edit(text.to_string()));
+                    }
                 }
-                if missing > 0 {
-                    ui.label(RichText::new((words.fields_left)(missing)).size(12.5).color(tone.text));
+                Part::Dismiss => {
+                    if ui.add(Button::new(words.dismiss.as_str()).frame(false).wrap_mode(TextWrapMode::Extend)).clicked() {
+                        actions.push(ProposalAction::Dismiss);
+                    }
                 }
-            });
-        });
+                Part::Left if missing > 0 => {
+                    ui.add(Label::new(RichText::new((words.fields_left)(missing)).size(12.5).color(tone.text)).extend());
+                }
+                Part::Left => {}
+            }
+        }
     }
 
     /// The room the head's buttons take on one line.

@@ -152,22 +152,33 @@ fn the_consent_card_says_yes_or_not_now() {
     assert_eq!(*h.state(), Some(true));
 }
 
-/// In a narrow window the buttons were drawn over whom the draft is to.
+/// In a narrow window the buttons were drawn over whom the draft is to, then, too wide for a line, out of the card.
 #[test]
-fn the_buttons_never_stand_over_whom_the_draft_is_to() {
-    for width in [280.0, 320.0, 390.0, 480.0, 560.0, 720.0] {
-        for filled in [false, true] {
+fn the_heads_pieces_stay_in_the_card_and_off_one_another() {
+    for width in [220.0, 280.0, 320.0, 390.0, 480.0, 560.0, 720.0] {
+        for (filled, waits) in [(false, false), (true, false), (true, true)] {
             let mut h = harness(0.05);
             h.set_size(egui::vec2(width, 900.0));
             if filled {
                 h.state_mut().card.values = vec!["Friday 30 October".into(), "1'250.00 CHF".into()];
             }
             h.run();
-            let to = h.get_by_label("to claire@example.com").rect();
-            for button in ["Send", "Edit", "Dismiss"] {
-                let at = h.get_by_label(button).rect();
-                assert!(!at.intersects(to), "{width}, {filled}: {button} at {at:?} over {to:?}");
-                assert!(at.min.x >= 0.0 && at.max.x <= width, "{width}, {filled}: {button} at {at:?} out of the card");
+            if waits {
+                h.state_mut().card.send_at = Some(h.ctx.input(|i| i.time) + 60.0);
+                h.run_steps(2);
+            }
+            let mut pieces = vec![h.get_by_label("to claire@example.com").rect()];
+            if waits {
+                pieces.push(h.get_by_label("Cancel").rect());
+            } else {
+                pieces.extend(["Send", "Edit", "Dismiss"].map(|label| h.get_by_label(label).rect()));
+            }
+            pieces.extend(h.query_by_label("2 fields to fill in").map(|left| left.rect()));
+            let expected = 5 - usize::from(filled) - 2 * usize::from(waits);
+            assert_eq!(pieces.len(), expected);
+            for (i, piece) in pieces.iter().enumerate() {
+                assert!(piece.min.x >= 0.0 && piece.max.x <= width, "{width}, {filled}, {waits}: {i} at {piece:?} out of the card");
+                assert!(!pieces[..i].iter().any(|other| other.intersects(*piece)), "{width}, {filled}, {waits}: {i} at {piece:?} over {pieces:?}");
             }
         }
     }
