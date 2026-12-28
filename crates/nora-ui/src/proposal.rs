@@ -313,6 +313,10 @@ impl ProposalCard {
             if !to.is_empty() {
                 ui.label(RichText::new(format!("{} {to}", words.to)).size(13.0).color(tone.dim));
             }
+            // In a narrow card the buttons have a line of their own: they were drawn over whom the draft is to.
+            if ui.available_size_before_wrap().x < self.buttons_width(ui, words, missing) {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(at) = self.send_at {
                     let left = (at - ui.input(|i| i.time)).max(0.0).ceil() as u32;
@@ -339,6 +343,20 @@ impl ProposalCard {
                 }
             });
         });
+    }
+
+    /// The room the head's buttons take on one line.
+    fn buttons_width(&self, ui: &Ui, words: &ProposalWords, missing: usize) -> f32 {
+        let left = (words.fields_left)(missing);
+        let sending = (words.sending)(SEND_DELAY_S.ceil() as u32);
+        let shown = match (self.send_at.is_some(), missing) {
+            (true, _) => vec![words.cancel.as_str(), sending.as_str()],
+            (false, 0) => vec![words.send.as_str(), words.edit.as_str(), words.dismiss.as_str()],
+            (false, _) => vec![words.send.as_str(), words.edit.as_str(), words.dismiss.as_str(), left.as_str()],
+        };
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let around = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        shown.iter().map(|text| ui.painter().layout_no_wrap((*text).to_string(), font.clone(), Color32::BLACK).size().x + around).sum()
     }
 
     /// The reply's text, line by line: its words, each empty field a pill, each filled one its value underlined; a

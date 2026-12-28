@@ -151,3 +151,24 @@ fn the_consent_card_says_yes_or_not_now() {
     h.run();
     assert_eq!(*h.state(), Some(true));
 }
+
+/// In a narrow window the buttons were drawn over whom the draft is to.
+#[test]
+fn the_buttons_never_stand_over_whom_the_draft_is_to() {
+    for width in [280.0, 320.0, 390.0, 480.0, 560.0, 720.0] {
+        for filled in [false, true] {
+            let mut h = harness(0.05);
+            h.set_size(egui::vec2(width, 900.0));
+            if filled {
+                h.state_mut().card.values = vec!["Friday 30 October".into(), "1'250.00 CHF".into()];
+            }
+            h.run();
+            let to = h.get_by_label("to claire@example.com").rect();
+            for button in ["Send", "Edit", "Dismiss"] {
+                let at = h.get_by_label(button).rect();
+                assert!(!at.intersects(to), "{width}, {filled}: {button} at {at:?} over {to:?}");
+                assert!(at.min.x >= 0.0 && at.max.x <= width, "{width}, {filled}: {button} at {at:?} out of the card");
+            }
+        }
+    }
+}
