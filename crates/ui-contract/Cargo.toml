@@ -28,36 +28,49 @@ color_fonts = ["dep:epaint", "epaint/color_fonts"]
 system_fonts = ["dep:fontique"]
 
 [dependencies]
-craft-behavior = { workspace = true }
+# //// Neoffice — this commit is not on a branch: PdfCraft's fork takes this one crate from it, by a `[patch]` of its Cargo.toml, over
+# the framework revision it follows (9888a585), which came before upstream's translated command labels (526c0081 and 4d085446,
+# both carried here). The crate's sisters are named at that revision, not by path, so that the editor builds each of them once:
+# taken from this checkout they would be other crates, with other types. Goes away with the patch, once the editor follows a
+# revision that holds both commits.
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # `Intent::Access` and the AccessKit action requests the key stage routes.
 accesskit = "0.25"
-craft-keymap = { workspace = true, features = ["egui"] }
-craft-theme = { workspace = true }
-craft-ui-macros = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["egui"] }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
+craft-ui-macros = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # `Tracked`: app models whose revision keys memoized views and write-through bindings.
-craft-tracked = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-tracked = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # `MemoKey`: SipHash-1-3 with a 128-bit output.
 siphasher = "1"
 # `MemoProps::identity`: the `TypeId` of a props type with its lifetimes erased.
 typeid = { workspace = true }
 # `CommandRef.params`, which a memo key walks.
 serde_json = { workspace = true }
-craft-settings = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 egui = { workspace = true }
 libtest-mimic = { version = "0.8", optional = true }
-craft-host = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-host = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # `WindowSystem` and `restore::Store`, which viewport mounts place windows through.
 # `ui`: the window crate's egui side builds once, the same for the runtime, the shell's `app` and the apps.
-craft-window = { workspace = true, features = ["ui"] }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-window = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["ui"] }
 # `quit`, which `runtime::windows::logic` routes a root close through.
-craft-quit = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # `appearance::SystemReader`, the OS appearance the root's `System` choices resolve from.
-craft-platform = { workspace = true, features = ["appearance", "clipboard"] }
-craft-i18n = { workspace = true, features = ["collate"] }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["appearance", "clipboard"] }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["collate"] }
 # `alt_code_char`, which the raw-input step decodes Alt+numpad codes with.
 
-craft-codepage = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 log = "0.4"
 scoped-tls = { workspace = true }
 smallvec = { workspace = true }
@@ -68,14 +81,17 @@ serde = { workspace = true }
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The installed font folders, for the on-demand font candidates (`fonts::SystemCandidates`).
-craft-font-catalog = { path = "../font-catalog", default-features = false }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", default-features = false }
 # The craft-fonts faces (`fonts::EmbeddedFace`, `fonts::ServedFace`).
-craft-fonts-build = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 # Only `color_fonts` reads it: the feature turns on epaint's colour glyphs.
 epaint = { version = "0.37", default-features = false, optional = true }
 
 # Icon parsing and rasterising: the bounded usvg/resvg stack every Craft app shares, without text or raster images.
-craft-svg = { workspace = true, features = ["draw"] }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["draw"] }
 # `std::time::Instant` on native; the browser clock on wasm, where `Instant::now` panics.
 web-time = "1.1"
 
@@ -89,12 +105,14 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 # The window host's end hook sets `NSWindow.movable` through craft-window's AppKit code.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `screen::available`: whether the browser has the EyeDropper, read at install for `Caps::SCREEN_CAPTURE`.
-craft-platform = { workspace = true, features = ["screen", "browser", "clipboard"] }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["screen", "browser", "clipboard"] }
 # `egui/files.rs`: a pathless dropped file's bytes, which the page reads only asynchronously.
 wasm-bindgen-futures = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-craft-window = { workspace = true, features = ["ui", "appkit"] }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-window = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["ui", "appkit"] }
 
 # build.rs reads icons/icons.toml and deflates the suite's default fonts (Inter, egui's faces) for `fonts::deflated_default_definitions`.
 [build-dependencies]
@@ -104,14 +122,16 @@ epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"]
 
 [dev-dependencies]
 craft-ui-contract = { path = ".", features = ["suite"] }
-craft-behavior = { workspace = true }
-craft-fonts-build = { workspace = true }
-craft-host = { workspace = true }
-craft-i18n = { workspace = true }
-craft-keymap = { workspace = true, features = ["egui"] }
-craft-theme = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
+craft-host = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0", features = ["egui"] }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 craft-ui-test-kit = { workspace = true, features = ["suite"] }
-craft-window = { workspace = true }
+# //// Neoffice — at that revision, not by path (see [dependencies]).
+craft-window = { git = "https://github.com/storytold/craft-libs", rev = "9888a585552d872ec94734daf064f96a0a25c41e", version = "0.1.0" }
 egui = { workspace = true }
 # The oracle for the deflated default faces (`tests/it/fonts/on_demand.rs`).
 epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"] }
