@@ -374,6 +374,8 @@ pub struct NoraPanel {
     end_offset: f32,
     /// The host's words for a failure of the connection to Nora; English (the error's own sentence) without them.
     error_words: Option<fn(&NoraError) -> String>,
+    /// The host's words for an action of Nora's the editor refused, whose sentence is written for her; that sentence without them.
+    refusal_words: Option<fn(&str) -> Option<String>>,
     /// When the turn under way began, by the frame clock, to say how long it has taken.
     busy_since: Option<f64>,
     voice: voice::Voice,
@@ -391,9 +393,17 @@ impl NoraPanel {
     }
 
     /// A panel that says a failure of the connection to Nora (no answer, a refusal of the server, a timeout) in the
-    /// app's language. The editor's own sentences (a refused action) are shown as they come.
+    /// app's language. The editor's own sentences (a refused action) are shown as they come, unless
+    /// [`Self::with_refusal_words`] gives others.
     pub fn with_error_words(mut self, words: fn(&NoraError) -> String) -> Self {
         self.error_words = Some(words);
+        self
+    }
+
+    /// A panel that gives the person other words than the ones Nora is refused with, which may name her commands; `None` for a
+    /// refusal the app shows elsewhere (NeoMail keeps her text on a card of its own, with why).
+    pub fn with_refusal_words(mut self, words: fn(&str) -> Option<String>) -> Self {
+        self.refusal_words = Some(words);
         self
     }
 
@@ -654,11 +664,14 @@ impl NoraPanel {
                     ui.add(Label::new(skin.text(self.labels.stopped.as_str(), Face::Body, 12.5, pal.weak)));
                 }
                 if let Some(error) = session.last_error() {
-                    let said = match (session.last_failure(), self.error_words) {
-                        (Some(failure), Some(words)) => words(failure),
-                        _ => error.to_string(),
+                    let said = match (session.last_failure(), self.error_words, self.refusal_words) {
+                        (Some(failure), Some(words), _) => Some(words(failure)),
+                        (None, _, Some(words)) => words(error),
+                        _ => Some(error.to_string()),
                     };
-                    self.notice(ui, &said, skin, true);
+                    if let Some(said) = said {
+                        self.notice(ui, &said, skin, true);
+                    }
                 }
                 // A turn lost to a page that ran nothing: the same request again, on the person's click only (a new turn).
                 if let Some(request) = session.resumable() {
@@ -1737,6 +1750,35 @@ mod tests {
         french.run();
         assert!(french.query_by_label("Nora n'a pas répondu à temps").is_some());
         assert!(french.query_by_label("Nora did not answer in time").is_none());
+    }
+
+    /// A refused action's sentence is Nora's (it may name her commands): the app gives the person others, or shows it elsewhere.
+    #[test]
+    fn a_refused_action_is_said_in_the_app_s_words_or_left_to_the_app() {
+        let refused = |why: &str| {
+            let mut nora = session();
+            let sent = nora.handle(Input::Send("Write 42 in B2".into()));
+            answer(&mut nora, &sent[0], json!({ "thread_id": "t1", "sent_at": 1_000.0 }));
+            let polls = nora.handle(Input::Tick { now_ms: 10 });
+            answer(&mut nora, &polls[0], json!({ "messages": [] }));
+            let action = json!({ "action": "doc_type_text", "text": "42", "callback_id": "c1" });
+            let played = answer(&mut nora, &polls[1], json!({ "actions": [action], "queued_at": [1_001.0], "now": 1_001.5 }));
+            let id = played.iter().find_map(|output| if let Output::Document(call) = output { Some(call.id) } else { None }).unwrap();
+            nora.handle(Input::DocumentResult { id, result: Err(why.into()) });
+            assert!(nora.last_error().is_some() && nora.last_failure().is_none());
+            nora
+        };
+        let words = |why: &str| (!why.ends_with("kept")).then(|| "Nora could not write there.".to_string());
+        let mut as_it_comes = harness(refused("Open it with cell.set"));
+        as_it_comes.run_steps(2);
+        assert!(as_it_comes.query_by_label("Open it with cell.set").is_some());
+        for (why, shown) in [("Open it with cell.set", true), ("Her text is kept", false)] {
+            let mut h = harness(refused(why));
+            h.state_mut().panel = NoraPanel::new().with_refusal_words(words);
+            h.run_steps(2);
+            assert!(h.query_by_label(why).is_none(), "{why}");
+            assert_eq!(h.query_by_label("Nora could not write there.").is_some(), shown, "{why}");
+        }
     }
 
     #[test]
