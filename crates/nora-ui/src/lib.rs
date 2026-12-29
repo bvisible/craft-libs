@@ -34,6 +34,7 @@
 //! sphere ([`orb`]). It follows the egui theme only to know whether it is light or dark. Everything the user reads is in
 //! [`NoraLabels`] and the other word lists (English by default); an app passes its own translations.
 
+mod hearing;
 mod icons;
 pub mod launcher;
 mod look;
@@ -43,11 +44,12 @@ mod orb_rings;
 pub mod proposal;
 pub mod voice;
 
+pub use hearing::Cut;
 pub use icons::{Icon, paint as paint_icon};
 pub use launcher::{LauncherWords, PaneMemory};
 pub use proposal::Context as ProposalContext;
 pub use proposal::{Choice, ConsentWords, ProposalAction, ProposalCard, ProposalTone, ProposalWords};
-pub use voice::VoiceWords;
+pub use voice::{Recorded, Voice, VoiceWords};
 
 use std::time::Duration;
 
@@ -277,6 +279,8 @@ impl Skin {
 /// How often the sphere and the voice's bars are drawn again while Nora works or listens (about twelve a second): an editor
 /// draws its whole window at each frame, and a document window is no place for thirty a second.
 const ANIMATION_FRAME: Duration = Duration::from_millis(80);
+/// How long the pane says that a recording stopped by itself in a silence.
+const CUT_SAID_SECONDS: f64 = 4.0;
 
 /// How strong the panel's weak words are (the greeting, the text box's hint, the notes under a turn), and its buttons that
 /// cannot be used yet (« Undo », « New conversation », « Send » with nothing typed): egui's 60 % and 50 % of the text's
@@ -385,6 +389,8 @@ pub struct NoraPanel {
     dictate_then_send: bool,
     /// What the microphone has to say (refused, nothing heard…), and when it began to be said.
     voice_notice: Option<(voice::Recorded, f64)>,
+    /// Since when it says that the recording stopped by itself in a silence.
+    cut_notice: Option<f64>,
 }
 
 impl NoraPanel {
@@ -484,7 +490,7 @@ impl NoraPanel {
         let skin = Skin::new(&self.style, ui.ctx(), dark);
         let now = ui.input(|input| input.time);
         self.track(session, now);
-        self.take_dictation(session);
+        self.take_dictation(session, now);
         // While the panel is drawn where it can be seen its microphone may stay open: an app that stops drawing it (its pane
         // closed, something else shown in its place) or draws it hidden has it let go by the recorder's watch (voice.rs, `Sight`),
         // whether it gives the dictation up or not.
@@ -539,10 +545,13 @@ impl NoraPanel {
         if self.voice_notice.as_ref().is_some_and(|(_, since)| now - since > 8.0) {
             self.voice_notice = None;
         }
+        if self.cut_notice.is_some_and(|since| now - since > CUT_SAID_SECONDS) || !self.voice.settled() {
+            self.cut_notice = None;
+        }
     }
 
     /// Puts the words of a dictation in the box, once (and sends them when the person stopped with the send button).
-    fn take_dictation(&mut self, session: &NoraSession) {
+    fn take_dictation(&mut self, session: &NoraSession, now: f64) {
         let Some(done) = session.dictation() else { return };
         if done.id <= self.dictation_seen {
             return;
@@ -555,6 +564,7 @@ impl NoraPanel {
             }
             self.draft.push_str(words);
             self.focus_input = true;
+            self.cut_notice = (self.voice.cut() == Some(Cut::Silence)).then_some(now);
         } else {
             self.dictate_then_send = false;
             // A server that failed heard no silence: the person is told it did not work, not to speak closer.
@@ -978,6 +988,10 @@ impl NoraPanel {
                 _ => &self.voice_words.failed,
             };
             self.notice(ui, words, skin, false);
+        } else if let Some(since) = self.cut_notice {
+            self.notice(ui, &self.voice_words.cut, skin, false);
+            // (It goes when its time is up, without waiting for the pointer to move.)
+            ui.ctx().request_repaint_after(Duration::from_secs_f64((CUT_SAID_SECONDS - (now - since)).max(0.05)));
         }
         let focused = ui.memory(|memory| memory.has_focus(input_id));
         let (border, width) = if focused { (pal.signal, 1.5) } else { (pal.border_strong, 1.0) };
@@ -2235,6 +2249,35 @@ mod tests {
         h.state_mut().panel.set_draft("");
         h.run_steps(3);
         assert_eq!(h.state().panel.draft(), "", "the same dictation is not put twice");
+    }
+
+    /// A recording that stopped by itself says so once its words are in the box, for a moment; nothing is sent.
+    #[test]
+    fn a_recording_that_stopped_in_a_silence_says_so_with_its_words() {
+        let words = VoiceWords::default();
+        let mut nora = session();
+        let sent = nora.handle(Input::Transcribe { audio_base64: "AAAA".into(), mime: "audio/webm".into() });
+        let Output::Http(request) = &sent[0] else { panic!("a call") };
+        let mut h = harness(nora);
+        let ctx = h.ctx.clone();
+        let voice = &mut h.state_mut().panel.voice;
+        voice.pretend_available();
+        voice.start(&ctx);
+        voice.begin_for_test(0.0);
+        for (rms, from, to) in [(0.002, 0, 5), (0.08, 5, 20), (0.002, 20, 60)] {
+            voice.hears_for_test(rms);
+            for step in from..to {
+                assert_eq!(voice.poll(f64::from(step) * 0.08), None);
+            }
+        }
+        assert!(voice.transcribing() && voice.cut() == Some(Cut::Silence));
+        assert!(h.query_by_label(&words.cut).is_none(), "not before the words are there");
+        let body = json!({ "message": { "success": true, "text": "corrige le texte" } }).to_string();
+        h.state_mut().session.handle(Input::Http(HttpResponse { id: request.id, status: 200, body }));
+        h.run_steps(3);
+        assert_eq!(h.state().panel.draft(), "corrige le texte");
+        assert!(h.query_by_label(&words.cut).is_some());
+        assert!(!h.state().actions.iter().any(|action| matches!(action, PanelAction::Send(_))), "nothing is sent");
     }
 
     #[test]

@@ -35,6 +35,12 @@ asked for:
 The one before (`c6db9e8`, 2026-11-12, 824 commits after `ea1fbeb`) changed none of upstream's code and none of ours; three files
 conflicted because both sides appended to the same place (`Cargo.toml`, `README.md`, `Cargo.lock`).
 
+## 2026-12-30: the contract the microphone's tests read
+
+`crates/nora-ui/testdata/dictation.contract.json` is a file we added (JSON carries no comment): the numbers and the English words of
+the Neoffice design system's one microphone, copied from its `components/forms/dictation.contract.json`. `src/hearing.rs` is compared
+with it. A value changes in the design system first, then here.
+
 ## 2026-12-01: French in `craft-proof`, upstream's and ours
 
 Upstream now has French of its own (`crates/proof/src/fr/`). Where it covers what the fork had added, upstream's is taken; where the

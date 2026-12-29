@@ -39,7 +39,9 @@ waiting for something, so an event-driven host keeps polling Nora without a time
 - A composer: **Enter sends, Shift+Enter starts a new line** (an Enter that confirms an input-method composition is left
   alone); while Nora works the message stays in the box, as in the desk's chat, and the round button stops her.
 - **Dictation**: a microphone in the composer where the page can record (`voice.rs`: `getUserMedia`, `MediaRecorder`, the level of
-  the voice). One click to speak, one to stop (the words go into the box) or the arrow (they go to Nora). The recording leaves the
+  the voice). One click to speak, one to stop (the words go into the box) or the arrow (they go to Nora). It stops
+  by itself after three seconds of silence, and lets the microphone go after eight without a word (`hearing.rs`, the numbers of the
+  design system's one microphone). The recording leaves the
   page as a `PanelAction::Dictate`, which the session turns into `nora.api.stt.transcribe` through the host (`Input::Transcribe`,
   `NoraSession::dictation`); a transcript of silence (« Sous-titrage Société Radio-Canada ») is never put in the box.
 - A card with **Allow** and **Refuse** when Nora asks to do something that needs a yes (saving, a

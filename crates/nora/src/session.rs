@@ -953,7 +953,7 @@ impl NoraSession {
         if audio_base64.is_empty() || audio_base64.len() > protocol::MAX_AUDIO_BASE64 {
             self.dictations += 1;
             self.dictation =
-                Some(Dictation { id: self.dictations, text: None, error: Some("The recording is too long: say it in two minutes or less".into()) });
+                Some(Dictation { id: self.dictations, text: None, error: Some("The recording is too long: say it in three minutes or less".into()) });
             out.push(Output::Changed);
             return;
         }

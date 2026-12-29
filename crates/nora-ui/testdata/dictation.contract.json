@@ -1,0 +1,23 @@
+{
+  "_": "//// Neoffice — added file (no upstream equivalent): what the one microphone of the Neoffice design system says of dictating (components/forms/dictation.contract.json, version 1): its numbers and its English words, for the tests to compare with. A value changes there first.",
+  "version": 1,
+  "cut": {
+    "silence_ms": 3000,
+    "no_voice_ms": 8000,
+    "max_ms": 180000,
+    "warn_at_ms": 165000,
+    "noise_window_ms": 300,
+    "level_every_ms": 60
+  },
+  "strings": {
+    "ready": "Dictate",
+    "stop": "Stop",
+    "listening": "Listening…",
+    "listening_hint": "I stop by myself when you go quiet.",
+    "writing": "Writing…",
+    "cut": "Stopped after {0} s of silence. Click the microphone to go on.",
+    "refused": "The microphone is refused.",
+    "nothing": "I heard nothing.",
+    "failed": "I could not write what you said."
+  }
+}

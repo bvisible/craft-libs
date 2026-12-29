@@ -1,6 +1,6 @@
 // //// Neoffice — added file (no upstream equivalent): the microphone of the pane, to dictate a request to Nora.
 
-//! Dictation. The person clicks the microphone, speaks, clicks again: what was said is recorded by the browser
+//! Dictation. The person clicks the microphone, speaks, clicks again, or goes quiet ([`crate::hearing`]): what was said is recorded by the browser
 //! (`getUserMedia` and `MediaRecorder`, where the page has them) and handed to the pane as a [`Recorded`] to be turned
 //! into words by the server ([`crate::PanelAction::Dictate`], then `NoraSession::dictation`). Nothing leaves the page
 //! until the recording is stopped, by the person or at its time limit, and the microphone is closed at that moment. A recording
@@ -11,7 +11,13 @@
 //! can neither show that it listens nor be stopped ([`Sight`]).
 //!
 //! The recorder is the browser's; outside a browser (the desktop build, the tests) there is none, and the pane offers no
-//! microphone. The level of the voice (an `AnalyserNode`) moves the bars the pane draws while it listens.
+//! microphone. The level of the voice (an `AnalyserNode`) moves the bars the pane draws while it listens, and tells when the person
+//! has gone quiet.
+//!
+//! An app with a field of its own to dictate into holds a [`Voice`] of its own, as the pane does: it draws what it likes, says each
+//! frame that it was drawn ([`Voice::drawn`]), takes what comes from [`Voice::poll`] and has the server write it down.
+
+use crate::hearing::{Cut, Ear, MAX_MS, WARN_AT_MS};
 
 /// What the pane says about the microphone, in the app's language. English by default.
 #[derive(Debug, Clone)]
@@ -32,6 +38,8 @@ pub struct VoiceWords {
     pub no_microphone: String,
     /// The recording or its transcription failed.
     pub failed: String,
+    /// The recording stopped by itself, the person having gone quiet; what was said is in the box.
+    pub cut: String,
 }
 
 impl Default for VoiceWords {
@@ -45,6 +53,7 @@ impl Default for VoiceWords {
             denied: "The microphone is blocked. Allow it for this page, then try again.".into(),
             no_microphone: "No microphone found on this computer.".into(),
             failed: "The dictation did not work. Try again, or type your request.".into(),
+            cut: "Stopped after 3 s of silence. Click the microphone to go on.".into(),
         }
     }
 }
@@ -52,7 +61,7 @@ impl Default for VoiceWords {
 /// A recording that is over. (The browser's refusals are only made in a browser.)
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) enum Recorded {
+pub enum Recorded {
     /// What the browser recorded, and its type (`audio/webm`, `audio/mp4`…).
     Audio { bytes: Vec<u8>, mime: String },
     /// Too short, or nothing but silence.
@@ -68,8 +77,6 @@ pub(crate) enum Recorded {
     Away,
 }
 
-/// The longest recording: past it the browser's recorder is stopped for the person (a request, not a meeting).
-const MAX_SECONDS: f64 = 120.0;
 /// A recording shorter than this, or with no voice above [`QUIET`], is not sent: a transcription of silence is made of
 /// words nobody said.
 const MIN_SECONDS: f64 = 0.6;
@@ -147,12 +154,15 @@ enum Phase {
     Transcribing,
 }
 
-/// The state of the microphone of one pane.
+/// The microphone of one field: a pane's, or an app's own.
 #[derive(Default)]
-pub(crate) struct Voice {
+pub struct Voice {
     phase: Phase,
     /// What to tell the person once, in a line under the composer.
     notice: Option<Recorded>,
+    /// What was heard of the recording under way, and why the last one ended if the person didn't stop it.
+    ear: Ear,
+    cut: Option<Cut>,
     recorder: platform::Recorder,
     /// Whether the pane's tests, or an app's (feature `test-support`), pretend there is a microphone.
     #[cfg(any(test, feature = "test-support"))]
@@ -194,11 +204,13 @@ impl Voice {
             return;
         }
         self.notice = None;
+        self.ear = Ear::default();
+        self.cut = None;
         self.phase = Phase::Opening;
         self.recorder.start(ctx);
     }
 
-    /// Stops the recording: it reaches [`Voice::take_recorded`] in a moment.
+    /// Stops the recording: [`Voice::poll`] hands it over in a moment.
     pub fn stop(&mut self) {
         if self.listening() {
             self.phase = Phase::Closing;
@@ -214,7 +226,22 @@ impl Voice {
 
     /// The voice's level, from 0 to 1, while it listens.
     pub fn level(&self) -> f32 {
-        self.recorder.level()
+        self.ear.level()
+    }
+
+    /// The person has gone quiet: what is left before the recording stops by itself, from 1 to 0.
+    pub fn silence_left(&self) -> Option<f32> {
+        self.listening().then(|| self.ear.left()).flatten()
+    }
+
+    /// Why the last recording ended, if the person didn't stop it.
+    pub fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
+    /// Whether the longest recording is near.
+    pub fn nearly_too_long(&self, now: f64) -> bool {
+        matches!(self.phase, Phase::Listening { since } if (now - since) * 1_000.0 >= WARN_AT_MS)
     }
 
     /// How many seconds the recording has run.
@@ -236,10 +263,23 @@ impl Voice {
         if self.phase == Phase::Opening && self.recorder.is_listening() {
             self.phase = Phase::Listening { since: now };
         }
-        if let Phase::Listening { since } = self.phase
-            && now - since > MAX_SECONDS
-        {
-            self.stop();
+        if let Phase::Listening { since } = self.phase {
+            let at = (now - since) * 1_000.0;
+            // No level (a page without one): nothing tells a silence, and the person stops it.
+            let heard = if self.ear.due(at) { self.recorder.heard().and_then(|rms| self.ear.hear(at, rms)) } else { None };
+            match heard.or((at >= MAX_MS).then_some(Cut::TooLong)) {
+                Some(Cut::NoVoice) => {
+                    self.cancel();
+                    self.cut = Some(Cut::NoVoice);
+                    self.notice = Some(Recorded::Nothing);
+                    return Some(Recorded::Nothing);
+                }
+                Some(cut) => {
+                    self.stop();
+                    self.cut = Some(cut);
+                }
+                None => {}
+            }
         }
         let finished = self.recorder.take(MIN_SECONDS, QUIET)?;
         match finished {
@@ -283,14 +323,21 @@ impl Voice {
     }
 
     /// A test's recording, as if the browser had ended one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn inject(&mut self, recorded: Recorded) {
         self.recorder.inject(recorded);
     }
 
-    #[cfg(test)]
+    /// A test's recording begins, as if the browser had handed the microphone over.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn begin_for_test(&mut self, now: f64) {
         self.phase = Phase::Listening { since: now };
+    }
+
+    /// The level a test's microphone hears from here on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hears_for_test(&mut self, rms: f32) {
+        self.recorder.hears(rms);
     }
 
     /// A look of the watch over the microphone, as the browser's makes between frames: whether it lets the microphone go.
@@ -309,8 +356,10 @@ mod platform {
     /// No recorder outside a browser; the tests may hand it a recording, and look as the browser's watch does.
     #[derive(Default)]
     pub(super) struct Recorder {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         ready: Option<Recorded>,
+        #[cfg(any(test, feature = "test-support"))]
+        rms: Option<f32>,
         #[cfg(test)]
         sight: Sight,
     }
@@ -343,21 +392,28 @@ mod platform {
         }
         pub fn stop(&mut self) {}
         pub fn cancel(&mut self) {}
-        pub fn level(&self) -> f32 {
-            0.0
+        pub fn heard(&mut self) -> Option<f32> {
+            #[cfg(any(test, feature = "test-support"))]
+            return self.rms;
+            #[cfg(not(any(test, feature = "test-support")))]
+            None
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn hears(&mut self, rms: f32) {
+            self.rms = Some(rms);
         }
         pub fn is_listening(&self) -> bool {
             false
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         pub fn inject(&mut self, recorded: Recorded) {
             self.ready = Some(recorded);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         pub fn take(&mut self, _min_seconds: f64, _quiet: f32) -> Option<Recorded> {
             self.ready.take()
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         pub fn take(&mut self, _min_seconds: f64, _quiet: f32) -> Option<Recorded> {
             None
         }
@@ -388,6 +444,11 @@ mod platform {
     /// in milliseconds: a frame the page around it hides (`display: none`, as the desk does with a page it leaves) is told
     /// nothing, nor is a panel its app stopped drawing.
     const WATCH_MS: i32 = 500;
+    /// The samples one reading of the voice's level is made of: some 20 ms.
+    const SAMPLES: usize = 1024;
+    /// The rate asked of the browser's recorder: ample for speech, and three minutes of it stay well under what the server takes
+    /// (`craft_nora::protocol::MAX_AUDIO_BASE64`), where a browser's own choice may not.
+    const BITS_PER_SECOND: u32 = 64_000;
 
     pub(super) fn available() -> bool {
         let Some(window) = web_sys::window() else { return false };
@@ -613,19 +674,22 @@ mod platform {
             shared.result = None;
         }
 
-        pub fn level(&self) -> f32 {
+        /// The voice's level now (root mean square of the last samples, 0 to 1); `None` where nothing reads it: no audio context,
+        /// or one the browser holds back until a gesture, which hears silence whatever is said.
+        pub fn heard(&mut self) -> Option<f32> {
             let mut shared = self.shared.borrow_mut();
-            let Some(analyser) = shared.analyser.clone() else { return 0.0 };
-            let mut samples = [128u8; 256];
-            analyser.get_byte_time_domain_data(&mut samples);
-            if samples.iter().any(|sample| *sample != 128) {
+            let analyser = shared.analyser.clone()?;
+            // (As floats: a byte's step, 0.008, is most of what tells a voice from a quiet room.)
+            let mut samples = [0.0f32; SAMPLES];
+            analyser.get_float_time_domain_data(&mut samples);
+            if samples.iter().any(|sample| *sample != 0.0) {
                 shared.saw_signal = true;
             }
-            let mean_square = samples.iter().map(|sample| ((*sample as f32 - 128.0) / 128.0).powi(2)).sum::<f32>() / samples.len() as f32;
-            // A voice at talking volume reads 0.05 to 0.3: stretched, so that the bars use their height.
-            let level = (mean_square.sqrt() * 4.0).clamp(0.0, 1.0);
-            shared.peak = shared.peak.max(level);
-            level
+            let rms = (samples.iter().map(|sample| sample * sample).sum::<f32>() / SAMPLES as f32).sqrt();
+            // A voice at talking volume reads 0.05 to 0.3: stretched, as the quiet one is told from silence ([`super::QUIET`]).
+            shared.peak = shared.peak.max((rms * 4.0).clamp(0.0, 1.0));
+            let running = shared.audio.as_ref().is_some_and(|audio| audio.state() == web_sys::AudioContextState::Running);
+            (running || shared.saw_signal).then_some(rms)
         }
 
         pub fn is_listening(&self) -> bool {
@@ -687,6 +751,7 @@ mod platform {
         if !mime.is_empty() {
             options.set_mime_type(mime);
         }
+        options.set_audio_bits_per_second(BITS_PER_SECOND);
         // A recorder the browser refuses leaves a stream nobody holds: its microphone is closed here.
         let recorder = MediaRecorder::new_with_media_stream_and_media_recorder_options(&stream, &options).map_err(|_| {
             stop_tracks(&stream);
@@ -699,7 +764,7 @@ mod platform {
                 (Ok(source), Ok(analyser)) => {
                     // A browser that starts audio only on a gesture hands back a suspended context: the level would read nothing.
                     let _ = audio.resume();
-                    analyser.set_fft_size(512);
+                    analyser.set_fft_size(SAMPLES as u32);
                     let _ = source.connect_with_audio_node(&analyser);
                     (Some(audio), Some(analyser))
                 }
@@ -856,6 +921,67 @@ mod tests {
         assert!(voice.settled());
         assert_eq!(voice.take_notice(), Some(Recorded::Nothing));
         assert_eq!(voice.take_notice(), None, "said once");
+    }
+
+    /// Reads `rms` in frames 80 ms apart, from `from` to `to` (seconds): what the microphone came to, if it did.
+    fn listens(voice: &mut Voice, from: f64, to: f64, rms: f32) -> Option<(Recorded, f64)> {
+        voice.hears_for_test(rms);
+        let mut now = from;
+        while now < to {
+            if let Some(recorded) = voice.poll(now) {
+                return Some((recorded, now));
+            }
+            now += 0.08;
+        }
+        None
+    }
+
+    #[test]
+    fn it_stops_by_itself_when_the_person_goes_quiet_and_says_why() {
+        let ctx = egui::Context::default();
+        let mut voice = Voice::default();
+        voice.start(&ctx);
+        voice.begin_for_test(100.0);
+        assert_eq!(listens(&mut voice, 100.0, 100.5, 0.002), None);
+        assert_eq!(listens(&mut voice, 100.5, 104.0, 0.08), None);
+        assert_eq!(listens(&mut voice, 104.0, 106.5, 0.002), None);
+        assert!(voice.listening() && voice.silence_left().is_some_and(|left| left < 0.25), "{:?}", voice.silence_left());
+        assert_eq!(voice.cut(), None);
+        assert_eq!(listens(&mut voice, 106.5, 107.3, 0.002), None);
+        assert!(voice.transcribing(), "stopped: what was said is being put together");
+        assert_eq!((voice.cut(), voice.silence_left()), (Some(Cut::Silence), None));
+        // Another recording knows nothing of it.
+        voice.cancel();
+        voice.start(&ctx);
+        assert_eq!(voice.cut(), None);
+    }
+
+    #[test]
+    fn without_a_word_the_microphone_is_let_go_and_it_says_it_heard_nothing() {
+        let ctx = egui::Context::default();
+        let mut voice = Voice::default();
+        voice.start(&ctx);
+        voice.begin_for_test(0.0);
+        let (came, at) = listens(&mut voice, 0.0, 20.0, 0.002).unwrap();
+        assert_eq!((came, voice.cut()), (Recorded::Nothing, Some(Cut::NoVoice)));
+        assert!((7.9..8.2).contains(&at), "{at}");
+        assert!(voice.settled());
+        assert_eq!(voice.take_notice(), Some(Recorded::Nothing));
+    }
+
+    #[test]
+    fn three_minutes_are_the_longest_and_where_nothing_reads_the_voice_the_only_limit() {
+        let ctx = egui::Context::default();
+        let mut voice = Voice::default();
+        voice.start(&ctx);
+        voice.begin_for_test(0.0);
+        assert_eq!(voice.poll(164.9), None);
+        assert!(voice.listening() && !voice.nearly_too_long(164.9));
+        assert_eq!(voice.poll(179.9), None);
+        assert!(voice.listening() && voice.nearly_too_long(179.9));
+        assert_eq!(voice.poll(180.0), None);
+        assert!(voice.transcribing());
+        assert_eq!(voice.cut(), Some(Cut::TooLong));
     }
 
     /// A panel drawn in the frames between two looks keeps its microphone, however many frames there were.

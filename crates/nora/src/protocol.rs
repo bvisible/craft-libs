@@ -27,7 +27,8 @@ pub const ANSWER_IN_PANE: &str = "/api/method/nora.api.cards.answer_in_pane";
 /// calls are JSON, so the host (the Drive's page, Neodesk) takes the recording as base64 in [`transcribe_body`] and makes the
 /// form itself, with the person's own credentials. A host that has no such door says so by not offering dictation.
 pub const STT_TRANSCRIBE: &str = "/api/method/nora.api.stt.transcribe";
-/// The largest recording a pane hands the server, as base64: two minutes of the browser's audio is some 600 KB; the hosts
+/// The largest recording a pane hands the server, as base64: three minutes at the rate the pane asks of the
+/// browser (64 kbit/s) are 1.9 MB; the hosts
 /// refuse a call over 4 MB.
 pub const MAX_AUDIO_BASE64: usize = 3_000_000;
 /// The largest PDF a pane hands Nora (`doc_export_pdf`, for an e-mail draft): sent in base64, a third more, through
