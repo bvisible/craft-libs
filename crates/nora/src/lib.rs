@@ -50,4 +50,4 @@ pub use policy::{CommandPolicy, Decision};
 pub use proposal::{Field, FieldKind, Piece, Proposal, Ready, Reply, StyleState, parse_ready};
 pub use protocol::{Activity, Card, CardChoice, ChatMessage, CommandCall, DocAction, DocActionKind, RemoteAction, Role};
 pub use reply::{Segment, instance_path, segments};
-pub use session::{Confirmation, Correction, Dictation, DocumentCall, Input, NoraSession, Output, SessionConfig, ShownCard};
+pub use session::{Confirmation, Correction, Dictation, DocumentCall, Input, NoraSession, Output, SessionConfig, ShownCard, Unplayed, WhyUnplayed};

@@ -2,7 +2,7 @@
 
 use craft_nora::{
     AppKind, CommandPolicy, Correction, DocActionKind, DocumentCall, DocumentInfo, HttpRequest, HttpResponse, Input, NoraError, NoraSession, Output,
-    PageContext, SessionConfig, protocol,
+    PageContext, SessionConfig, WhyUnplayed, protocol,
 };
 use serde_json::{Value, json};
 
@@ -1821,4 +1821,33 @@ fn undo_goes_back_under_the_turn_of_the_change_that_is_left() {
     assert_eq!(under(&nora), vec![2], "the newest change is of the second turn");
     type_once(&mut nora, 65_000, "c3", json!({"changed": false, "undone": 1}));
     assert_eq!(under(&nora), vec![1], "the first turn's change can still be undone, there");
+}
+
+/// What Nora had written is not lost with the action refused before the editor saw it: the host takes it, to show it.
+#[test]
+fn a_write_refused_before_the_editor_saw_it_is_handed_to_the_host_once() {
+    let write = |callback: &str| json!({"action": "doc_execute", "command": "draft.new", "params": {"text": "Bonjour"}, "callback_id": callback});
+    // The page ran nothing meanwhile: the write and what it carried, once; a reading carries nothing.
+    let mut nora = started_at(1_000.0);
+    let reading = json!({"action": "doc_observe", "callback_id": "r1"});
+    let refused = poll_queue(&mut nora, 100, json!({"actions": [reading, write("w1")], "queued_at": [1_002.0, 1_002.0], "now": 1_482.0}));
+    assert!(documents(&refused).is_empty());
+    let kept = nora.take_unplayed();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].why, WhyUnplayed::PageAsleep);
+    assert!(matches!(&kept[0].kind, DocActionKind::Execute { command, params } if command == "draft.new" && params["text"] == "Bonjour"));
+    assert!(nora.take_unplayed().is_empty(), "handed over once");
+    // Given up on: the write that came after it.
+    let mut late = started_at(1_000.0);
+    given_up(&mut late);
+    poll_queue(&mut late, 495_200, json!({"actions": [write("w1")], "queued_at": [1_490.0], "now": 1_495.0}));
+    assert_eq!(late.take_unplayed().iter().map(|kept| kept.why).collect::<Vec<_>>(), [WhyUnplayed::TooLate]);
+    // One that ran is the editor's; a new conversation keeps nothing of the one before.
+    let mut fine = started_at(1_000.0);
+    poll_queue(&mut fine, 100, json!({"actions": [write("w1")], "queued_at": [1_001.0], "now": 1_001.5}));
+    assert!(fine.take_unplayed().is_empty());
+    let mut reset = started_at(1_000.0);
+    poll_queue(&mut reset, 100, json!({"actions": [write("w1")], "queued_at": [1_002.0], "now": 1_482.0}));
+    reset.handle(Input::Reset);
+    assert!(reset.take_unplayed().is_empty());
 }

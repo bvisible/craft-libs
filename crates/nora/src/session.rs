@@ -323,6 +323,8 @@ pub struct NoraSession {
     /// queue was last judged: an action that waited that long in the queue waited on the editor at work, not on a page
     /// that ran nothing.
     action_allowance_ms: u64,
+    /// The writes refused before the editor saw them, until the host takes them ([`Self::take_unplayed`]).
+    unplayed: Vec<Unplayed>,
     /// The last dictation, and how many there were.
     dictation: Option<Dictation>,
     dictations: u64,
@@ -343,6 +345,25 @@ pub enum Correction {
     /// Part of it was done, part was not: the reply is shown with a word under it.
     PartlyDone,
 }
+
+/// Why a write of Nora's never reached the editor ([`Unplayed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyUnplayed {
+    /// The page ran nothing while the write waited (a tab in the background, a computer asleep).
+    PageAsleep,
+    /// It came after the pane had stopped waiting for the turn, and said so.
+    TooLate,
+}
+
+/// A write of Nora's the session refused before the editor saw it ([`NoraSession::take_unplayed`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unplayed {
+    pub kind: DocActionKind,
+    pub why: WhyUnplayed,
+}
+
+/// The most writes kept for the host to take, the oldest let go first.
+const MAX_UNPLAYED: usize = 8;
 
 impl NoraSession {
     pub fn new(cfg: SessionConfig, context: PageContext) -> Self {
@@ -386,6 +407,7 @@ impl NoraSession {
             frozen_seen: false,
             action_done: false,
             action_allowance_ms: 0,
+            unplayed: Vec::new(),
             dictation: None,
             dictations: 0,
         }
@@ -467,6 +489,12 @@ impl NoraSession {
             return None;
         }
         self.transcript.get(self.turn_index).filter(|message| message.role == Role::User).map(|message| message.text.as_str())
+    }
+
+    /// The writes of Nora's refused here since the last call, which the editor never saw (its page ran nothing, or the turn
+    /// was given up on): what she had prepared is in them, so a host can show it to the person instead of losing it.
+    pub fn take_unplayed(&mut self) -> Vec<Unplayed> {
+        std::mem::take(&mut self.unplayed)
     }
 
     /// The last failure, to show in the panel. A successful read clears it.
@@ -844,6 +872,7 @@ impl NoraSession {
                         self.refuse(action, STOPPED, out);
                     } else if given_up {
                         self.note_refusal(&action, this_turn);
+                        self.keep_unplayed(&action, this_turn, WhyUnplayed::TooLate);
                         self.refuse(action, LATE, out);
                     } else if earlier {
                         self.refuse(action, EARLIER, out);
@@ -855,6 +884,7 @@ impl NoraSession {
                             self.abandoned = true;
                         }
                         self.note_refusal(&action, this_turn);
+                        self.keep_unplayed(&action, this_turn, WhyUnplayed::PageAsleep);
                         self.refuse(action, FROZEN, out);
                     } else {
                         self.last_activity_ms = self.now_ms;
@@ -989,6 +1019,17 @@ impl NoraSession {
     fn note_refusal(&mut self, action: &RemoteAction, this_turn: bool) {
         if this_turn && matches!(action, RemoteAction::Doc(doc) if doc.kind.acts()) {
             self.turn_marks.entry(self.turn_index).or_default().refused = true;
+        }
+    }
+
+    /// Keeps a write refused here for the host to take ([`Self::take_unplayed`]).
+    fn keep_unplayed(&mut self, action: &RemoteAction, this_turn: bool, why: WhyUnplayed) {
+        let RemoteAction::Doc(doc) = action else { return };
+        if this_turn && doc.kind.modifies() {
+            if self.unplayed.len() >= MAX_UNPLAYED {
+                self.unplayed.remove(0);
+            }
+            self.unplayed.push(Unplayed { kind: doc.kind.clone(), why });
         }
     }
 
@@ -1361,6 +1402,7 @@ impl NoraSession {
         self.thaw_ms = None;
         self.lost = false;
         self.abandoned = false;
+        self.unplayed.clear();
         out.push(Output::Changed);
     }
 
