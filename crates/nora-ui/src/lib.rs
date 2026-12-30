@@ -331,6 +331,25 @@ impl Default for CorrectionWords {
     }
 }
 
+/// What the pane says when the person sends a message that cannot go yet: it waits in the box while Nora works on the one
+/// before, and Enter did nothing that shows. English by default: an app sets its own words here.
+#[derive(Debug, Clone)]
+pub struct HeldWords {
+    /// Nora is at work.
+    pub working: String,
+    /// She waits for the person's yes or no, on a card.
+    pub asks: String,
+}
+
+impl Default for HeldWords {
+    fn default() -> Self {
+        HeldWords {
+            working: "Nora is still working. Your message stays here: send it when she is done.".into(),
+            asks: "Nora is waiting for your answer on the card. Your message stays here: send it afterwards.".into(),
+        }
+    }
+}
+
 /// The conversation with Nora, drawn into the `Ui` it is given (a side panel, a window…).
 #[derive(Debug, Default)]
 pub struct NoraPanel {
@@ -345,6 +364,10 @@ pub struct NoraPanel {
     pub resume_words: ResumeWords,
     /// What is said of a reply whose turn could not act in the document in time.
     pub correction_words: CorrectionWords,
+    /// What is said of a message the person sends while Nora is not done with the one before.
+    pub held_words: HeldWords,
+    /// A card of the app's own waits for the person's yes or no before Nora goes on (the pane knows of its own).
+    pub asks_person: bool,
     /// Set when the app does not carry the person's answer to a card (it drops [`PanelAction::AnswerCard`] and
     /// [`PanelAction::ChooseOnCard`]): why, in one line, shown on a card that waits for the person in place of its
     /// buttons, which would do nothing. `None` (the default): the buttons.
@@ -391,6 +414,8 @@ pub struct NoraPanel {
     voice_notice: Option<(voice::Recorded, f64)>,
     /// Since when it says that the recording stopped by itself in a silence.
     cut_notice: Option<f64>,
+    /// The person sent a message that waits in the box: why is said until Nora is done, or the box is empty.
+    held_back: bool,
 }
 
 impl NoraPanel {
@@ -785,7 +810,9 @@ impl NoraPanel {
         let (fill, ink) = if error { (pal.error_fill, pal.error_text) } else { (pal.warn_fill, pal.warn_text) };
         Frame::new().fill(fill).corner_radius(CornerRadius::same(RADIUS_MD)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(Label::new(skin.text(text, Face::Body, 13.0, ink)).wrap());
+            let said = ui.add(Label::new(skin.text(text, Face::Body, 13.0, ink)).wrap());
+            // It comes away from where the person types: a screen reader says it.
+            ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
         });
     }
 
@@ -993,6 +1020,11 @@ impl NoraPanel {
             // (It goes when its time is up, without waiting for the pointer to move.)
             ui.ctx().request_repaint_after(Duration::from_secs_f64((CUT_SAID_SECONDS - (now - since)).max(0.05)));
         }
+        self.held_back &= busy && !self.draft.trim().is_empty();
+        if self.held_back {
+            let asks = self.asks_person || !session.confirmations().is_empty();
+            self.notice(ui, if asks { &self.held_words.asks } else { &self.held_words.working }, skin, false);
+        }
         let focused = ui.memory(|memory| memory.has_focus(input_id));
         let (border, width) = if focused { (pal.signal, 1.5) } else { (pal.border_strong, 1.0) };
         let mut send_clicked = false;
@@ -1070,6 +1102,9 @@ impl NoraPanel {
             let text = std::mem::take(&mut self.draft);
             actions.push(PanelAction::Send(text.trim().to_string()));
             self.scroll_to_end = true;
+        } else if enter && busy {
+            self.held_back = true;
+            ui.ctx().request_repaint();
         }
         // A dictation that was stopped with the send arrow goes as soon as its words are in the box.
         if self.dictate_then_send && !self.voice.transcribing() && !self.voice.listening() && self.voice.settled() {
@@ -1820,6 +1855,45 @@ mod tests {
         assert_eq!(h.state().panel.draft(), "Second", "and the message is still there");
         assert!(h.query_by_label("Send").is_none(), "the button stops Nora instead");
         assert!(h.query_by_label("Stop").is_some());
+    }
+
+    #[test]
+    fn a_message_that_does_not_go_yet_says_why_when_it_is_sent() {
+        let words = HeldWords::default();
+        let mut nora = session();
+        nora.handle(Input::Send("First".into()));
+        let mut h = harness(nora);
+        h.run_steps(2);
+        type_into_the_box(&mut h, "Second");
+        h.run_steps(2);
+        assert!(h.query_by_label(&words.working).is_none(), "nothing is said to who only types");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert!(h.query_by_label(&words.working).is_some(), "Enter did nothing: the pane says why");
+        assert!(h.query_by_label(&words.asks).is_none());
+        // Her card waits for the person: it is their turn, not hers.
+        h.state_mut().panel.asks_person = true;
+        h.run_steps(2);
+        assert!(h.query_by_label(&words.asks).is_some() && h.query_by_label(&words.working).is_none());
+        // Once she is done the message can go, and nothing is left to say.
+        h.state_mut().session.handle(Input::Cancel);
+        h.run_steps(2);
+        assert!(h.query_by_label(&words.asks).is_none() && h.query_by_label(&words.working).is_none());
+        assert_eq!(h.state().panel.draft(), "Second");
+        // Nor is it said again at her next turn, before the person sends something.
+        h.state_mut().session.handle(Input::Send("Third".into()));
+        h.run_steps(2);
+        assert!(h.query_by_label(&words.asks).is_none() && h.query_by_label(&words.working).is_none());
+    }
+
+    #[test]
+    fn a_question_of_noras_own_is_the_persons_turn_too() {
+        let mut h = harness(asking(json!({ "action": "doc_save", "callback_id": "c1" })));
+        h.run_steps(2);
+        type_into_the_box(&mut h, "Second");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert!(h.query_by_label(&HeldWords::default().asks).is_some());
     }
 
     #[test]
