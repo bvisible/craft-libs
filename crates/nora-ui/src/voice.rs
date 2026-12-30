@@ -322,20 +322,21 @@ impl Voice {
         self.pretend = true;
     }
 
-    /// A test's recording, as if the browser had ended one.
-    #[cfg(any(test, feature = "test-support"))]
+    /// A test's recording, as if the browser had ended one. (These three are for tests outside a browser: in one, its own microphone
+    /// records.)
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
     pub fn inject(&mut self, recorded: Recorded) {
         self.recorder.inject(recorded);
     }
 
     /// A test's recording begins, as if the browser had handed the microphone over.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
     pub fn begin_for_test(&mut self, now: f64) {
         self.phase = Phase::Listening { since: now };
     }
 
     /// The level a test's microphone hears from here on.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
     pub fn hears_for_test(&mut self, rms: f32) {
         self.recorder.hears(rms);
     }
